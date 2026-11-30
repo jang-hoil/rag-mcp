@@ -107,7 +107,7 @@ class RapidOcrBackend:
 
     모델(약 100MB)은 model_dir에 둔다. 내려받기는 `doctor --download-ocr-models` 또는
     RAG_HF_OFFLINE=0일 때만 한다(임베딩 모델과 같은 오프라인 기본값 — 방화벽 대기 방지).
-    mobile 검출기는 긴 줄을 자주 놓쳐서 server 검출기를 쓴다(docs/research 조사 참고).
+    mobile 검출기는 긴 줄을 자주 놓쳐서 server 검출기를 쓴다(운영가이드 "OCR 준비" 참고).
     한계: 줄 방향 보정(use_cls)을 끄므로 90°·180° 회전된 스캔 이미지와 세로쓰기는 깨진다.
     """
 
