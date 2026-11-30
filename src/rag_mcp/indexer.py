@@ -241,11 +241,15 @@ class Indexer:
                 str(source), document_id, self.config,
                 fiscal_year=m.fiscal_year, doc_name=m.doc_name, force=True,
             )
+            # 사용자 metadata는 유지하고 meta.ocr만 이번 파싱 결과로 교체(없으면 옛 값 제거).
+            metadata = {k: v for k, v in (m.meta or {}).items() if k != "ocr"}
+            if meta.get("ocr"):
+                metadata["ocr"] = meta["ocr"]
             # 되살린 경로를 매니페스트에 굳혀 다음부터 변환 없이 바로 열리게 한다.
             self.index_chunks(
                 document_id, chunks, doc_name=meta.get("doc_name", m.doc_name),
                 fiscal_year=meta.get("fiscal_year", m.fiscal_year),
-                source_path=str(source), metadata=(m.meta or None),
+                source_path=str(source), metadata=(metadata or None),
                 bm25_k1=bm25_k1, bm25_b=bm25_b,
             )
             return {"ok": True, "document_id": document_id, "num_chunks": len(chunks), "reparse": True}

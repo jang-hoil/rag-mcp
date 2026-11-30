@@ -943,3 +943,32 @@ def test_server_ingest_pdf_tool_returns_job(tmp_path, monkeypatch):
         server._service = None
         os.environ.pop("RAG_QDRANT_PATH", None)
         os.environ.pop("RAG_DATA_DIR", None)
+
+
+def test_reindex_reparse_refreshes_ocr_meta(svc, monkeypatch, tmp_path):
+    """reparse=True는 새 파싱의 meta.ocr로 교체하고, 사용자 metadata는 유지한다."""
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_text("dummy")
+    svc.ingest_chunks("o1", [Chunk(chunk_id="o1::c0", document_id="o1", text="옛 본문", fiscal_year=2026)],
+                      source_path=str(pdf),
+                      metadata={"부서": "예산과", "ocr": {"ocr_backend": "TesseractOcrBackend"}})
+    new_ocr = {"ocr_applied": True, "ocr_backend": "RapidOcrBackend", "ocr_pages": [3]}
+
+    def fake_parse(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
+        return ([Chunk(chunk_id="o1::c0", document_id="o1", text="새 본문", fiscal_year=fiscal_year)],
+                {"doc_name": doc_name, "fiscal_year": fiscal_year, "ocr": new_ocr})
+
+    monkeypatch.setattr("rag_mcp.pipeline.parse_and_chunk", fake_parse)
+    assert svc.reindex_document("o1", reparse=True)["ok"] is True
+    meta = svc.manifests.read("o1").meta
+    assert meta["ocr"] == new_ocr
+    assert meta["부서"] == "예산과"
+    hit = svc.search_documents("새 본문", document_id="o1")
+    assert hit[0]["source"]["meta"]["ocr"]["ocr_backend"] == "RapidOcrBackend"
+
+    def fake_parse_no_ocr(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
+        return ([Chunk(chunk_id="o1::c0", document_id="o1", text="새 본문", fiscal_year=fiscal_year)], {})
+
+    monkeypatch.setattr("rag_mcp.pipeline.parse_and_chunk", fake_parse_no_ocr)
+    assert svc.reindex_document("o1", reparse=True)["ok"] is True
+    assert "ocr" not in svc.manifests.read("o1").meta, "OCR 없는 재파싱인데 옛 meta.ocr가 남음"
