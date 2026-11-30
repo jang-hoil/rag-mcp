@@ -188,3 +188,37 @@ def test_real_engine_reads_code_and_amount(engine, tmp_path):
     assert warning is None, warning
     text = backend.recognize(png)
     assert "201-01" in text and "3,000,000" in text
+
+
+def test_rapidocr_load_failure_falls_back_to_tesseract(monkeypatch, tmp_path):
+    """오프라인 PC에 모델이 없으면 모든 쪽이 빈 OCR이 되지 않게 tesseract로 넘어가야 한다."""
+    import rag_mcp.ocr as ocr_mod
+
+    def broken_build(self):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_build_engine", broken_build)
+    monkeypatch.setattr(ocr_mod, "engine_available", lambda engine: True)
+    fake_tess = FakeOcrBackend()
+    monkeypatch.setattr(ocr_mod, "TesseractOcrBackend", lambda lang: fake_tess)
+    png = tmp_path / "p1.png"
+    png.write_bytes(b"x")
+    chunks = [Chunk(chunk_id="d::c0", document_id="d", text="a", needs_image=True, page=1, page_image=str(png))]
+
+    _, info = augment_chunks_with_ocr(chunks, Config(data_dir=tmp_path, ocr_mode="auto", ocr_engine="rapidocr"))
+
+    assert fake_tess.calls == 1
+    assert "RapidOCR" in info["ocr_warning"] and "network unreachable" in info["ocr_warning"]
+
+
+def test_rapidocr_not_loaded_when_no_page_needs_ocr(monkeypatch, tmp_path):
+    import rag_mcp.ocr as ocr_mod
+
+    def must_not_build(self):
+        raise AssertionError("모델을 불필요하게 로드함")
+
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_build_engine", must_not_build)
+    monkeypatch.setattr(ocr_mod, "engine_available", lambda engine: True)
+    chunks = [Chunk(chunk_id="d::c0", document_id="d", text="본문", needs_image=False, page=1)]
+    _, info = augment_chunks_with_ocr(chunks, Config(data_dir=tmp_path, ocr_mode="auto", ocr_engine="rapidocr"))
+    assert info["ocr_applied"] is False

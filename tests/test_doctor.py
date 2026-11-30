@@ -5,7 +5,7 @@ from rag_mcp.doctor import CommandResult, check_ocr_environment
 
 
 def test_doctor_reports_missing_tesseract():
-    cfg = Config(ocr_mode="auto", ocr_lang="kor+eng")
+    cfg = Config(ocr_mode="auto", ocr_engine="tesseract", ocr_lang="kor+eng")
 
     report = check_ocr_environment(cfg, find_executable=lambda name: None)
 
@@ -16,7 +16,7 @@ def test_doctor_reports_missing_tesseract():
 
 
 def test_doctor_reports_required_languages():
-    cfg = Config(ocr_mode="auto", ocr_lang="kor+eng")
+    cfg = Config(ocr_mode="auto", ocr_engine="tesseract", ocr_lang="kor+eng")
 
     def fake_run(command: list[str]) -> CommandResult:
         assert command[-1] == "--list-langs"

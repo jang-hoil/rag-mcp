@@ -107,7 +107,7 @@ class RapidOcrBackend:
         from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
         self.model_dir.mkdir(parents=True, exist_ok=True)
-        return RapidOCR(
+        engine = RapidOCR(
             params={
                 "Global.model_root_dir": str(self.model_dir),
                 "Global.log_level": "warning",
@@ -121,6 +121,12 @@ class RapidOcrBackend:
                 "Rec.model_type": ModelType.MOBILE,
             }
         )
+        # rapidocr 3.x는 모델을 첫 인식 때 올린다. 여기서 미리 올려야 다운로드·로드 실패가
+        # load() 단계에서 드러나 tesseract 대체가 동작한다.
+        for name in ("_load_det_model", "_load_rec_model"):
+            if hasattr(engine, name):
+                getattr(engine, name)()
+        return engine
 
     def recognize(self, image_path: Path) -> str:
         result = self.load()(str(image_path))
@@ -139,7 +145,7 @@ def select_ocr_engine(
     warning = None
     if wanted not in OCR_ENGINES:
         warning = f"RAG_OCR_ENGINE={config.ocr_engine!r}은 지원하지 않음(tesseract|rapidocr)"
-        wanted = "tesseract"
+        wanted = "rapidocr"
     order = [wanted] + [e for e in OCR_ENGINES if e != wanted]
     for engine in order:
         if available(engine):
@@ -167,6 +173,21 @@ def get_ocr_backend(
     return None, warning
 
 
+def _load_rapidocr_or_fallback(
+    ocr: RapidOcrBackend, config: Config
+) -> tuple[Optional[OcrBackend], Optional[str]]:
+    """OCR할 쪽이 있을 때만 모델을 올린다. 실패(오프라인에 모델 없음 등)하면 tesseract로 대체."""
+    try:
+        ocr.load()
+        return ocr, None
+    except Exception as e:  # 모델 다운로드·onnxruntime 로드 실패 모두
+        reason = f"RapidOCR 모델 준비 실패({e}) — `rag-mcp doctor` 안내 참고"
+    fallback = TesseractOcrBackend(lang=config.ocr_lang) if engine_available("tesseract") else None
+    reason += " → tesseract로 대체" if fallback is not None else " → OCR 생략"
+    print(f"[rag-mcp] OCR 경고: {reason}", file=sys.stderr, flush=True)
+    return fallback, reason
+
+
 def _refresh_chunk_flags(chunk: Chunk) -> None:
     chunk.has_amount = has_amount(chunk.text)
     chunk.has_code = has_code(chunk.text)
@@ -187,6 +208,14 @@ def augment_chunks_with_ocr(
     if ocr is None:
         info["ocr_skipped"] = warning or "OCR 엔진 미설치 — page_image(vision)만 사용"
         return chunks, info
+    if isinstance(ocr, RapidOcrBackend) and any(
+        c.page_image and chunk_needs_page_ocr(c, config) for c in chunks
+    ):
+        ocr, load_warning = _load_rapidocr_or_fallback(ocr, config)
+        warning = "; ".join(w for w in (warning, load_warning) if w) or None
+        if ocr is None:
+            info["ocr_skipped"] = warning
+            return chunks, info
     if warning:
         info["ocr_warning"] = warning
 
