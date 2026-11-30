@@ -83,11 +83,18 @@ def main(argv: list[str] | None = None) -> int:
         from .config import load_config
         from .doctor import check_ocr_environment
         config = load_config()
+        download_error = None
         if args.download_ocr_models:
-            from .ocr import RapidOcrBackend, rapidocr_model_dir
-            RapidOcrBackend(rapidocr_model_dir(config)).load()
-        _print(check_ocr_environment(config))
-        return 0
+            try:
+                from .ocr import RapidOcrBackend, rapidocr_model_dir
+                RapidOcrBackend(rapidocr_model_dir(config)).load(allow_download=True)
+            except Exception as e:  # 오프라인·패키지 미설치도 트레이스백 대신 JSON으로 보고
+                download_error = f"{type(e).__name__}: {e}"
+        report = check_ocr_environment(config)
+        if download_error:
+            report = {**report, "ok": False, "download_error": download_error}
+        _print(report)
+        return 1 if download_error else 0
 
     from .service import RagService
     svc = RagService()

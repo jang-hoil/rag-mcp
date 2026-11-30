@@ -45,7 +45,11 @@ def _lang_tokens(raw: str) -> list[str]:
 def _check_rapidocr(config: Config, module_available: Callable[[str], bool]) -> dict:
     packages = {name: module_available(name) for name in ("rapidocr", "onnxruntime")}
     model_dir = rapidocr_model_dir(config)
-    missing_models = [name for name in RAPIDOCR_MODEL_FILES if not (model_dir / name).is_file()]
+    # 0바이트(다운로드 중단·복사 오류) 파일도 없는 것으로 본다. 해시 대조는 로드 때 한다.
+    missing_models = [
+        name for name in RAPIDOCR_MODEL_FILES
+        if not (model_dir / name).is_file() or (model_dir / name).stat().st_size == 0
+    ]
     issues = [f"{name} 미설치: uv sync 필요(--no-group ocr 없이)" for name, ok in packages.items() if not ok]
     if missing_models:
         issues.append(
@@ -97,13 +101,13 @@ def check_ocr_environment(
     rapidocr = _check_rapidocr(config, module_available)
     engines = {"tesseract": {"ok": not issues, "issues": list(issues)}, "rapidocr": rapidocr}
     installed = {
-        "tesseract": pytesseract_found and pillow_found,
+        "tesseract": pytesseract_found and pillow_found and tesseract_path is not None,
         "rapidocr": all(rapidocr["python_packages"].values()),
     }
     selected, warning = select_ocr_engine(config, available=installed.__getitem__)
     configured = config.ocr_engine.strip().lower()
     # 판정은 설정한 엔진 기준. 대체 엔진으로 돌더라도 설정과 다르면 문제로 보고한다.
-    issues = list(engines.get(configured, engines["tesseract"])["issues"])
+    issues = list(engines.get(configured, engines["rapidocr"])["issues"])
     if warning:
         issues.insert(0, warning)
     ok = config.ocr_mode == "off" or not issues

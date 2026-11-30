@@ -37,3 +37,20 @@ def test_parse_and_chunk_from_cached_parsed(cfg):
     if mashed:
         assert mashed[0].page_image
         assert Path(mashed[0].page_image).exists()
+
+
+def test_parse_and_chunk_keeps_ocr_warning_only_info(monkeypatch, tmp_path):
+    """대체 경고만 있는 OCR 결과(적용·생략 없음)도 meta.ocr에 남아야 한다."""
+    import types
+
+    import rag_mcp.pipeline as pipe
+
+    parsed = types.SimpleNamespace(parsed_dir=tmp_path)
+    monkeypatch.setattr(pipe, "parse_pdf", lambda *a, **k: parsed)
+    monkeypatch.setattr(pipe, "extract_doc_meta", lambda *a, **k: {"doc_name": "x"})
+    monkeypatch.setattr(pipe, "build_chunks", lambda *a, **k: [])
+    info = {"ocr_applied": False, "ocr_skipped": None, "ocr_warning": "rapidocr 미설치 → tesseract로 대체"}
+    monkeypatch.setattr(pipe, "augment_chunks_with_ocr", lambda chunks, config: (chunks, info))
+
+    _, meta = parse_and_chunk(tmp_path / "a.pdf", "a", Config(data_dir=tmp_path))
+    assert meta["ocr"]["ocr_warning"] == info["ocr_warning"]

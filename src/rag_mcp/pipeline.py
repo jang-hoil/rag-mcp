@@ -49,7 +49,7 @@ def parse_and_chunk(
                 chunk.page_image = page_paths[chunk.page]
 
     chunks, ocr_info = augment_chunks_with_ocr(chunks, config)
-    if ocr_info.get("ocr_applied") or ocr_info.get("ocr_skipped"):
+    if any(ocr_info.get(k) for k in ("ocr_applied", "ocr_skipped", "ocr_warning")):
         meta["ocr"] = ocr_info
 
     return chunks, meta

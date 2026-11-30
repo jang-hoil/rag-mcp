@@ -5,7 +5,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import os
+import shutil
+import statistics
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -18,16 +22,22 @@ from .ocr_triage import chunk_needs_page_ocr
 
 _OCR_SEP = "\n\n[OCR]\n"
 OCR_ENGINES = ("tesseract", "rapidocr")
-# 엔진별로 있어야 하는 파이썬 모듈. tesseract는 시스템 실행파일도 필요하지만(doctor가 확인)
-# 기존 동작대로 모듈만 본다 — 실행파일이 없으면 recognize 실패 → 빈 OCR로 처리된다.
+# 엔진별로 있어야 하는 파이썬 모듈. tesseract는 시스템 실행파일(PATH의 tesseract)도 본다.
 _ENGINE_MODULES = {
     "tesseract": ("pytesseract", "PIL"),
     "rapidocr": ("rapidocr", "onnxruntime"),
 }
 
 
-# RapidOCR이 첫 사용 때 model_dir로 내려받는 파일(방향 분류기는 끄므로 불필요).
-RAPIDOCR_MODEL_FILES = ("ch_PP-OCRv5_det_server.onnx", "korean_PP-OCRv5_rec_mobile.onnx")
+# RapidOCR이 model_dir로 내려받는 파일과 기대 SHA-256(rapidocr 3.10.0 default_models.yaml 값).
+# 출처: https://www.modelscope.cn/models/RapidAI/RapidOCR (PaddleOCR PP-OCRv5 ONNX 변환본, Apache-2.0).
+# rapidocr는 이미 있는 파일만 해시를 대조하므로, 새로 받은 직후에도 여기서 대조한다.
+# 방향 분류기는 끄므로 필요 없다. rapidocr 버전을 올리면 test_ocr이 값 불일치를 알려준다.
+RAPIDOCR_MODEL_SHA256 = {
+    "ch_PP-OCRv5_det_server.onnx": "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad",
+    "korean_PP-OCRv5_rec_mobile.onnx": "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b",
+}
+RAPIDOCR_MODEL_FILES = tuple(RAPIDOCR_MODEL_SHA256)
 
 
 def rapidocr_model_dir(config: Config) -> Path:
@@ -60,20 +70,32 @@ def join_boxes_into_lines(boxes: Any, txts: Any) -> str:
     RapidOCR은 표 한 행(과목코드·과목명·금액)을 상자 여러 개로 돌려준다. 행 단위로 합쳐야
     코드와 금액이 한 줄에 남아 BM25·has_code/has_amount 판정에 유리하다.
     """
-    items = []
-    for box, txt in zip(boxes if boxes is not None else [], txts or []):
-        ys = [float(pt[1]) for pt in box]
-        items.append((min(ys), max(ys), min(float(pt[0]) for pt in box), str(txt)))
-    if not items:
+    pairs = list(zip(boxes if boxes is not None else [], txts or []))
+    if not pairs:
         return ""
-    items.sort(key=lambda it: (it[0] + it[1]) / 2)
+    # 기울어진 스캔: 폭 1,600px에서 2.5°만 기울어도 오른쪽 상자가 행 간격만큼 내려간다.
+    # 상자 윗변(좌상→우상) 기울기의 중앙값으로 쪽 전체 기울기를 잡고 y를 보정한다.
+    slopes = [
+        (float(b[1][1]) - float(b[0][1])) / (float(b[1][0]) - float(b[0][0]))
+        for b, _ in pairs
+        if float(b[1][0]) - float(b[0][0]) > 1
+    ]
+    slope = statistics.median(slopes) if slopes else 0.0
+    items = []
+    for box, txt in pairs:
+        ys = [float(pt[1]) - slope * float(pt[0]) for pt in box]
+        h = max(max(ys) - min(ys), 1.0)
+        items.append(((min(ys) + max(ys)) / 2, h, min(float(pt[0]) for pt in box), str(txt)))
+    items.sort(key=lambda it: it[0])
     lines: list[list[tuple]] = []
     for it in items:
-        cy, h = (it[0] + it[1]) / 2, it[1] - it[0]
+        cy, h = it[0], it[1]
         if lines:
             last = lines[-1]
-            lcy = sum((x[0] + x[1]) / 2 for x in last) / len(last)
-            if abs(cy - lcy) <= h / 2:
+            lcy = sum(x[0] for x in last) / len(last)
+            line_h = sum(x[1] for x in last) / len(last)
+            # 큰 상자·작은 상자 어느 쪽에서 봐도 같게: 둘 중 작은 높이의 절반까지만 같은 행.
+            if abs(cy - lcy) <= min(h, line_h) / 2:
                 last.append(it)
                 continue
         lines.append([it])
@@ -83,21 +105,57 @@ def join_boxes_into_lines(boxes: Any, txts: Any) -> str:
 class RapidOcrBackend:
     """RapidOCR(onnxruntime) — 검출 PP-OCRv5 server + 인식 PP-OCRv5 한국어 mobile.
 
-    모델은 첫 사용 시 model_dir로 내려받는다(약 100MB). 오프라인 PC는 그 폴더를 미리 복사해 둔다.
+    모델(약 100MB)은 model_dir에 둔다. 내려받기는 `doctor --download-ocr-models` 또는
+    RAG_HF_OFFLINE=0일 때만 한다(임베딩 모델과 같은 오프라인 기본값 — 방화벽 대기 방지).
     mobile 검출기는 긴 줄을 자주 놓쳐서 server 검출기를 쓴다(docs/research 조사 참고).
+    한계: 줄 방향 보정(use_cls)을 끄므로 90°·180° 회전된 스캔 이미지와 세로쓰기는 깨진다.
     """
 
     def __init__(self, model_dir: Path, engine: Callable[[str], Any] | None = None):
         self.model_dir = Path(model_dir)
         self._engine = engine
 
-    def load(self):
-        """엔진을 만든다(모델이 없으면 이때 내려받음). doctor --download-ocr-models도 이걸 쓴다."""
+    def load(self, *, allow_download: bool | None = None):
+        """엔진을 만들고 모델을 올린다. allow_download 기본값은 RAG_HF_OFFLINE=0일 때만 참."""
         if self._engine is None:
+            if allow_download is None:
+                allow_download = os.environ.get("RAG_HF_OFFLINE", "1").strip() == "0"
+            self._allow_download = allow_download
             self._engine = self._build_engine()
         return self._engine
 
+    def _verify_models(self) -> list[str]:
+        """있는 모델의 SHA-256을 대조해 불일치 파일은 지우고 오류를 낸다. 없는 파일 이름을 돌려준다."""
+        missing, bad = [], []
+        for name, expected in RAPIDOCR_MODEL_SHA256.items():
+            path = self.model_dir / name
+            if not path.is_file():
+                missing.append(name)
+                continue
+            digest = hashlib.sha256()
+            with path.open("rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(block)
+            if digest.hexdigest() != expected:
+                path.unlink()
+                bad.append(name)
+        if bad:
+            raise RuntimeError(f"RapidOCR 모델 SHA-256 불일치로 삭제함: {', '.join(bad)} ({self.model_dir})")
+        return missing
+
     def _build_engine(self):
+        missing = self._verify_models()
+        if missing and not getattr(self, "_allow_download", False):
+            raise RuntimeError(
+                f"RapidOCR 모델 없음({', '.join(missing)}, {self.model_dir}) — 오프라인 기본값이라 "
+                "내려받지 않음. `uv run rag-mcp doctor --download-ocr-models`로 준비"
+            )
+        engine = self._create_engine()
+        if missing:
+            self._verify_models()  # 새로 받은 파일도 대조
+        return engine
+
+    def _create_engine(self):
         try:
             import truststore  # 사내망 TLS 프록시에서 첫 모델 다운로드용(embeddings.py와 같은 이유)
 
@@ -134,13 +192,16 @@ class RapidOcrBackend:
 
 
 def engine_available(engine: str) -> bool:
+    if engine == "tesseract" and shutil.which("tesseract") is None:
+        return False
     return all(importlib.util.find_spec(m) is not None for m in _ENGINE_MODULES[engine])
 
 
 def select_ocr_engine(
-    config: Config, *, available: Callable[[str], bool] = engine_available
+    config: Config, *, available: Callable[[str], bool] | None = None
 ) -> tuple[Optional[str], Optional[str]]:
     """(쓸 엔진, 경고). 고른 엔진 → 나머지 엔진 순으로 설치된 첫 엔진을 쓴다."""
+    available = available or engine_available
     wanted = config.ocr_engine.strip().lower()
     warning = None
     if wanted not in OCR_ENGINES:
@@ -159,7 +220,7 @@ def select_ocr_engine(
 
 
 def get_ocr_backend(
-    config: Config, *, available: Callable[[str], bool] = engine_available
+    config: Config, *, available: Callable[[str], bool] | None = None
 ) -> tuple[Optional[OcrBackend], Optional[str]]:
     if config.ocr_mode == "off":
         return None, None
@@ -222,6 +283,7 @@ def augment_chunks_with_ocr(
     info["ocr_backend"] = type(ocr).__name__
     page_cache: dict[str, str] = {}
     pages_done: set[int] = set()
+    errors: list[str] = []
 
     for chunk in chunks:
         if not chunk_needs_page_ocr(chunk, config):
@@ -233,8 +295,9 @@ def augment_chunks_with_ocr(
         if key not in page_cache:
             try:
                 page_cache[key] = ocr.recognize(Path(img)).strip()
-            except Exception:
+            except Exception as e:  # 한 쪽 실패로 색인 전체를 멈추지 않되, 이유는 남긴다
                 page_cache[key] = ""
+                errors.append(f"{chunk.page}쪽: {e}")
         ocr_text = page_cache[key]
         if ocr_text and _OCR_SEP.strip() not in chunk.text:
             chunk.text = chunk.text.rstrip() + _OCR_SEP + ocr_text
@@ -243,6 +306,9 @@ def augment_chunks_with_ocr(
             if chunk.page is not None:
                 pages_done.add(chunk.page)
 
+    if errors:
+        failed = f"OCR 실패 {len(errors)}쪽(첫 오류 {errors[0]})"
+        info["ocr_warning"] = "; ".join(w for w in (info.get("ocr_warning"), failed) if w)
     if page_cache and any(v for v in page_cache.values()):
         info["ocr_applied"] = True
         info["ocr_pages"] = sorted(pages_done)
