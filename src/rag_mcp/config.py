@@ -102,6 +102,9 @@ class Config:
         default_factory=lambda: int(_env("RAG_OCR_MIN_CHARS", "30"))
     )
     ocr_lang: str = field(default_factory=lambda: _env("RAG_OCR_LANG", "kor+eng"))
+    # OCR 엔진: tesseract | rapidocr. 고른 엔진이 없으면 다른 엔진으로 넘어가고(경고 기록),
+    # 둘 다 없으면 OCR을 생략한다. RapidOCR 모델은 data/models/rapidocr에 둔다.
+    ocr_engine: str = field(default_factory=lambda: _env("RAG_OCR_ENGINE", "tesseract"))
     # 스캔 PDF 문서 단위 OpenDataLoader hybrid (off면 페이지 OCR만; hybrid 서버 별도 기동)
     odl_hybrid: str = field(default_factory=lambda: _env("RAG_ODL_HYBRID", "off"))
     odl_hybrid_url: str = field(default_factory=lambda: _env("RAG_ODL_HYBRID_URL", ""))

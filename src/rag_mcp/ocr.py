@@ -1,11 +1,15 @@
 """OCR — needs_image 페이지 PNG → chunk.text 보강 (검색용). page_image는 vision용으로 유지.
 
-pytesseract(+ 시스템 Tesseract) 미설치 시 페이지 OCR은 건너뛰고 page_image만 남긴다.
+엔진은 RAG_OCR_ENGINE(tesseract | rapidocr). 고른 엔진이 설치돼 있지 않으면 다른 엔진으로
+넘어가며 경고를 남기고, 둘 다 없으면 페이지 OCR은 건너뛰고 page_image만 남긴다.
 """
 from __future__ import annotations
 
+import importlib.util
+import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from .config import Config
 from .metadata import has_amount, has_code
@@ -13,6 +17,13 @@ from .models import Chunk
 from .ocr_triage import chunk_needs_page_ocr
 
 _OCR_SEP = "\n\n[OCR]\n"
+OCR_ENGINES = ("tesseract", "rapidocr")
+# 엔진별로 있어야 하는 파이썬 모듈. tesseract는 시스템 실행파일도 필요하지만(doctor가 확인)
+# 기존 동작대로 모듈만 본다 — 실행파일이 없으면 recognize 실패 → 빈 OCR로 처리된다.
+_ENGINE_MODULES = {
+    "tesseract": ("pytesseract", "PIL"),
+    "rapidocr": ("rapidocr", "onnxruntime"),
+}
 
 
 class OcrBackend(Protocol):
@@ -34,15 +45,113 @@ class TesseractOcrBackend:
         return pytesseract.image_to_string(Image.open(image_path), lang=self.lang) or ""
 
 
-def get_ocr_backend(config: Config) -> Optional[OcrBackend]:
+def join_boxes_into_lines(boxes: Any, txts: Any) -> str:
+    """글자 상자들을 같은 행끼리 왼쪽→오른쪽으로 이어 한 줄로 만든다.
+
+    RapidOCR은 표 한 행(과목코드·과목명·금액)을 상자 여러 개로 돌려준다. 행 단위로 합쳐야
+    코드와 금액이 한 줄에 남아 BM25·has_code/has_amount 판정에 유리하다.
+    """
+    items = []
+    for box, txt in zip(boxes if boxes is not None else [], txts or []):
+        ys = [float(pt[1]) for pt in box]
+        items.append((min(ys), max(ys), min(float(pt[0]) for pt in box), str(txt)))
+    if not items:
+        return ""
+    items.sort(key=lambda it: (it[0] + it[1]) / 2)
+    lines: list[list[tuple]] = []
+    for it in items:
+        cy, h = (it[0] + it[1]) / 2, it[1] - it[0]
+        if lines:
+            last = lines[-1]
+            lcy = sum((x[0] + x[1]) / 2 for x in last) / len(last)
+            if abs(cy - lcy) <= h / 2:
+                last.append(it)
+                continue
+        lines.append([it])
+    return "\n".join(" ".join(x[3] for x in sorted(line, key=lambda x: x[2])) for line in lines)
+
+
+class RapidOcrBackend:
+    """RapidOCR(onnxruntime) — 검출 PP-OCRv5 server + 인식 PP-OCRv5 한국어 mobile.
+
+    모델은 첫 사용 시 model_dir로 내려받는다(약 100MB). 오프라인 PC는 그 폴더를 미리 복사해 둔다.
+    mobile 검출기는 긴 줄을 자주 놓쳐서 server 검출기를 쓴다(docs/research 조사 참고).
+    """
+
+    def __init__(self, model_dir: Path, engine: Callable[[str], Any] | None = None):
+        self.model_dir = Path(model_dir)
+        self._engine = engine
+
+    def _build_engine(self):
+        try:
+            import truststore  # 사내망 TLS 프록시에서 첫 모델 다운로드용(embeddings.py와 같은 이유)
+
+            truststore.inject_into_ssl()
+        except ImportError:
+            pass
+        from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        return RapidOCR(
+            params={
+                "Global.model_root_dir": str(self.model_dir),
+                "Global.log_level": "warning",
+                # 방향 분류기(0/180°)가 숫자 줄을 뒤집어 "3,000,000원"을 "000'000'ε"로 읽은 실측이 있어 끈다.
+                # 업무 문서 스캔은 줄 단위로 뒤집힌 경우가 거의 없다.
+                "Global.use_cls": False,
+                "Det.ocr_version": OCRVersion.PPOCRV5,
+                "Det.model_type": ModelType.SERVER,
+                "Rec.lang_type": LangRec.KOREAN,
+                "Rec.ocr_version": OCRVersion.PPOCRV5,
+                "Rec.model_type": ModelType.MOBILE,
+            }
+        )
+
+    def recognize(self, image_path: Path) -> str:
+        if self._engine is None:
+            self._engine = self._build_engine()
+        result = self._engine(str(image_path))
+        return join_boxes_into_lines(getattr(result, "boxes", None), getattr(result, "txts", None))
+
+
+def engine_available(engine: str) -> bool:
+    return all(importlib.util.find_spec(m) is not None for m in _ENGINE_MODULES[engine])
+
+
+def select_ocr_engine(
+    config: Config, *, available: Callable[[str], bool] = engine_available
+) -> tuple[Optional[str], Optional[str]]:
+    """(쓸 엔진, 경고). 고른 엔진 → 나머지 엔진 순으로 설치된 첫 엔진을 쓴다."""
+    wanted = config.ocr_engine.strip().lower()
+    warning = None
+    if wanted not in OCR_ENGINES:
+        warning = f"RAG_OCR_ENGINE={config.ocr_engine!r}은 지원하지 않음(tesseract|rapidocr)"
+        wanted = "tesseract"
+    order = [wanted] + [e for e in OCR_ENGINES if e != wanted]
+    for engine in order:
+        if available(engine):
+            if engine != wanted:
+                warning = (warning + "; " if warning else "") + (
+                    f"{wanted} 미설치 → {engine}로 대체"
+                )
+            return engine, warning
+    missing = f"OCR 엔진 미설치: {', '.join(order)} — page_image(vision)만 사용"
+    return None, (warning + "; " if warning else "") + missing
+
+
+def get_ocr_backend(
+    config: Config, *, available: Callable[[str], bool] = engine_available
+) -> tuple[Optional[OcrBackend], Optional[str]]:
     if config.ocr_mode == "off":
-        return None
-    try:
-        import pytesseract  # noqa: F401
-        from PIL import Image  # noqa: F401
-    except ImportError:
-        return None
-    return TesseractOcrBackend(lang=config.ocr_lang)
+        return None, None
+    engine, warning = select_ocr_engine(config, available=available)
+    if warning:
+        print(f"[rag-mcp] OCR 경고: {warning}", file=sys.stderr, flush=True)
+    if engine == "rapidocr":
+        return RapidOcrBackend(config.data_dir / "models" / "rapidocr"), warning
+    if engine == "tesseract":
+        return TesseractOcrBackend(lang=config.ocr_lang), warning
+    return None, warning
 
 
 def _refresh_chunk_flags(chunk: Chunk) -> None:
@@ -61,10 +170,12 @@ def augment_chunks_with_ocr(
     if config.ocr_mode == "off":
         return chunks, info
 
-    ocr = backend if backend is not None else get_ocr_backend(config)
+    ocr, warning = (backend, None) if backend is not None else get_ocr_backend(config)
     if ocr is None:
-        info["ocr_skipped"] = "pytesseract 미설치 — page_image(vision)만 사용"
+        info["ocr_skipped"] = warning or "OCR 엔진 미설치 — page_image(vision)만 사용"
         return chunks, info
+    if warning:
+        info["ocr_warning"] = warning
 
     info["ocr_backend"] = type(ocr).__name__
     page_cache: dict[str, str] = {}
