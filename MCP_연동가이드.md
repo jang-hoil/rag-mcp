@@ -71,7 +71,7 @@ stdio 방식으로 등록하는 절차. 아래 내용은 실제 stdio 핸드셰�
    ```
    uv --directory "C:\\Users\\Owner\\Desktop\\RAG MCP" run rag-mcp doctor
    ```
-   → `ok=false`면 Tesseract 실행파일 또는 `kor+eng` 언어팩을 확인.
+   → `ok=false`면 `issues`를 본다. 기본 엔진 RapidOCR은 모델 파일(`data/models/rapidocr`), Tesseract는 실행파일·`kor+eng` 언어팩을 확인.
 4. JSON 유효성(편집 후 깨지면 모든 MCP 서버가 로드 실패):
    ```
    python -c "import json; json.load(open(r'%APPDATA%\Claude\claude_desktop_config.json', encoding='utf-8')); print('OK')"
@@ -128,9 +128,9 @@ stdio 방식으로 등록하는 절차. 아래 내용은 실제 stdio 핸드셰�
 ### OCR 운영 메모
 - 기본 `RAG_OCR=auto`는 전체 문서 OCR이 아니라 필요 구간 OCR이다.
 - 스캔 PDF 의심 + `RAG_ODL_HYBRID` 설정 시에만 OpenDataLoader hybrid OCR 후보가 된다.
-- 깨진 표/뭉친 표는 `needs_image=True` 청크의 page image만 Tesseract OCR로 보강한다.
+- 깨진 표/뭉친 표는 `needs_image=True` 청크의 page image만 OCR로 보강한다. 엔진은 `RAG_OCR_ENGINE`(기본 `rapidocr`, 또는 `tesseract`).
 - OCR 적용/skip 사유는 manifest와 검색 결과의 `meta.ocr`에 남는다.
-- 로컬 Tesseract가 없으면 OCR은 건너뛰고 `page_image`만 유지된다. 실행 전 `uv run rag-mcp doctor`로 확인한다.
+- 고른 엔진을 쓸 수 없으면(예: 오프라인 PC에 RapidOCR 모델 없음) 다른 엔진으로 대체하고 `meta.ocr.ocr_warning`에 남긴다. 둘 다 없으면 OCR은 건너뛰고 `page_image`만 유지된다. 실행 전 `uv run rag-mcp doctor`로 확인한다.
 ## 6. Qdrant server 모드 (Codex·Claude 동시 사용)
 
 운영값은 다음과 같다.

@@ -1,4 +1,4 @@
-"""Runtime diagnostics for optional OCR dependencies."""
+"""Runtime diagnostics for optional OCR dependencies (Tesseract·RapidOCR 둘 다 보고)."""
 from __future__ import annotations
 
 import importlib.util
@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .config import Config
+from .ocr import RAPIDOCR_MODEL_FILES, rapidocr_model_dir, select_ocr_engine
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,30 @@ def _module_available(name: str) -> bool:
 def _lang_tokens(raw: str) -> list[str]:
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     return [line for line in lines if not line.lower().startswith("list of available")]
+
+
+def _check_rapidocr(config: Config, module_available: Callable[[str], bool]) -> dict:
+    packages = {name: module_available(name) for name in ("rapidocr", "onnxruntime")}
+    model_dir = rapidocr_model_dir(config)
+    # 0바이트(다운로드 중단·복사 오류) 파일도 없는 것으로 본다. 해시 대조는 로드 때 한다.
+    missing_models = [
+        name for name in RAPIDOCR_MODEL_FILES
+        if not (model_dir / name).is_file() or (model_dir / name).stat().st_size == 0
+    ]
+    issues = [f"{name} 미설치: uv sync 필요(--no-group ocr 없이)" for name, ok in packages.items() if not ok]
+    if missing_models:
+        issues.append(
+            f"RapidOCR 모델 없음({', '.join(missing_models)}): 인터넷 연결 상태에서 "
+            "`uv run rag-mcp doctor --download-ocr-models` 실행, 또는 다른 PC의 폴더를 "
+            f"{model_dir}로 복사"
+        )
+    return {
+        "ok": not issues,
+        "python_packages": packages,
+        "model_dir": str(model_dir),
+        "missing_models": missing_models,
+        "issues": issues,
+    }
 
 
 def check_ocr_environment(
@@ -73,10 +98,25 @@ def check_ocr_environment(
     if tesseract_path is not None and missing_langs:
         issues.append(f"Tesseract 언어 데이터 누락: {', '.join(missing_langs)}")
 
+    rapidocr = _check_rapidocr(config, module_available)
+    engines = {"tesseract": {"ok": not issues, "issues": list(issues)}, "rapidocr": rapidocr}
+    installed = {
+        "tesseract": pytesseract_found and pillow_found and tesseract_path is not None,
+        "rapidocr": all(rapidocr["python_packages"].values()),
+    }
+    selected, warning = select_ocr_engine(config, available=installed.__getitem__)
+    configured = config.ocr_engine.strip().lower()
+    # 판정은 설정한 엔진 기준. 대체 엔진으로 돌더라도 설정과 다르면 문제로 보고한다.
+    issues = list(engines.get(configured, engines["rapidocr"])["issues"])
+    if warning:
+        issues.insert(0, warning)
     ok = config.ocr_mode == "off" or not issues
     return {
         "ok": ok,
         "ocr_mode": config.ocr_mode,
+        "ocr_engine": config.ocr_engine,
+        "selected_engine": selected,
+        "engines": engines,
         "python_packages": {
             "pytesseract": pytesseract_found,
             "PIL": pillow_found,

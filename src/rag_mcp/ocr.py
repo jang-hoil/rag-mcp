@@ -1,11 +1,19 @@
 """OCR — needs_image 페이지 PNG → chunk.text 보강 (검색용). page_image는 vision용으로 유지.
 
-pytesseract(+ 시스템 Tesseract) 미설치 시 페이지 OCR은 건너뛰고 page_image만 남긴다.
+엔진은 RAG_OCR_ENGINE(tesseract | rapidocr). 고른 엔진이 설치돼 있지 않으면 다른 엔진으로
+넘어가며 경고를 남기고, 둘 다 없으면 페이지 OCR은 건너뛰고 page_image만 남긴다.
 """
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import os
+import shutil
+import statistics
+import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from .config import Config
 from .metadata import has_amount, has_code
@@ -13,6 +21,28 @@ from .models import Chunk
 from .ocr_triage import chunk_needs_page_ocr
 
 _OCR_SEP = "\n\n[OCR]\n"
+OCR_ENGINES = ("tesseract", "rapidocr")
+# 엔진별로 있어야 하는 파이썬 모듈. tesseract는 시스템 실행파일(PATH의 tesseract)도 본다.
+_ENGINE_MODULES = {
+    "tesseract": ("pytesseract", "PIL"),
+    "rapidocr": ("rapidocr", "onnxruntime"),
+}
+
+
+# RapidOCR이 model_dir로 내려받는 파일과 기대 SHA-256(rapidocr 3.10.0 default_models.yaml 값).
+# 출처: https://www.modelscope.cn/models/RapidAI/RapidOCR (PaddleOCR PP-OCRv5 ONNX 변환본, Apache-2.0).
+# rapidocr는 이미 있는 파일만 해시를 대조하므로, 새로 받은 직후에도 여기서 대조한다.
+# 방향 분류기는 끄므로 필요 없다. rapidocr 버전을 올리면 test_ocr이 값 불일치를 알려준다.
+RAPIDOCR_MODEL_SHA256 = {
+    "ch_PP-OCRv5_det_server.onnx": "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad",
+    "korean_PP-OCRv5_rec_mobile.onnx": "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b",
+}
+RAPIDOCR_MODEL_FILES = tuple(RAPIDOCR_MODEL_SHA256)
+
+
+def rapidocr_model_dir(config: Config) -> Path:
+    """venv 밖(data/models)에 두어 uv sync 재설치에도 모델이 남는다."""
+    return config.data_dir / "models" / "rapidocr"
 
 
 class OcrBackend(Protocol):
@@ -34,15 +64,189 @@ class TesseractOcrBackend:
         return pytesseract.image_to_string(Image.open(image_path), lang=self.lang) or ""
 
 
-def get_ocr_backend(config: Config) -> Optional[OcrBackend]:
+def join_boxes_into_lines(boxes: Any, txts: Any) -> str:
+    """글자 상자들을 같은 행끼리 왼쪽→오른쪽으로 이어 한 줄로 만든다.
+
+    RapidOCR은 표 한 행(과목코드·과목명·금액)을 상자 여러 개로 돌려준다. 행 단위로 합쳐야
+    코드와 금액이 한 줄에 남아 BM25·has_code/has_amount 판정에 유리하다.
+    """
+    pairs = list(zip(boxes if boxes is not None else [], txts or []))
+    if not pairs:
+        return ""
+    # 기울어진 스캔: 폭 1,600px에서 2.5°만 기울어도 오른쪽 상자가 행 간격만큼 내려간다.
+    # 상자 윗변(좌상→우상) 기울기의 중앙값으로 쪽 전체 기울기를 잡고 y를 보정한다.
+    slopes = [
+        (float(b[1][1]) - float(b[0][1])) / (float(b[1][0]) - float(b[0][0]))
+        for b, _ in pairs
+        if float(b[1][0]) - float(b[0][0]) > 1
+    ]
+    slope = statistics.median(slopes) if slopes else 0.0
+    items = []
+    for box, txt in pairs:
+        ys = [float(pt[1]) - slope * float(pt[0]) for pt in box]
+        h = max(max(ys) - min(ys), 1.0)
+        items.append(((min(ys) + max(ys)) / 2, h, min(float(pt[0]) for pt in box), str(txt)))
+    items.sort(key=lambda it: it[0])
+    lines: list[list[tuple]] = []
+    for it in items:
+        cy, h = it[0], it[1]
+        if lines:
+            last = lines[-1]
+            lcy = sum(x[0] for x in last) / len(last)
+            line_h = sum(x[1] for x in last) / len(last)
+            # 큰 상자·작은 상자 어느 쪽에서 봐도 같게: 둘 중 작은 높이의 절반까지만 같은 행.
+            if abs(cy - lcy) <= min(h, line_h) / 2:
+                last.append(it)
+                continue
+        lines.append([it])
+    return "\n".join(" ".join(x[3] for x in sorted(line, key=lambda x: x[2])) for line in lines)
+
+
+class RapidOcrBackend:
+    """RapidOCR(onnxruntime) — 검출 PP-OCRv5 server + 인식 PP-OCRv5 한국어 mobile.
+
+    모델(약 100MB)은 model_dir에 둔다. 내려받기는 `doctor --download-ocr-models` 또는
+    RAG_HF_OFFLINE=0일 때만 한다(임베딩 모델과 같은 오프라인 기본값 — 방화벽 대기 방지).
+    mobile 검출기는 긴 줄을 자주 놓쳐서 server 검출기를 쓴다(운영가이드 "OCR 준비" 참고).
+    한계: 줄 방향 보정(use_cls)을 끄므로 90°·180° 회전된 스캔 이미지와 세로쓰기는 깨진다.
+    """
+
+    def __init__(self, model_dir: Path, engine: Callable[[str], Any] | None = None):
+        self.model_dir = Path(model_dir)
+        self._engine = engine
+
+    def load(self, *, allow_download: bool | None = None):
+        """엔진을 만들고 모델을 올린다. allow_download 기본값은 RAG_HF_OFFLINE=0일 때만 참."""
+        if self._engine is None:
+            if allow_download is None:
+                allow_download = os.environ.get("RAG_HF_OFFLINE", "1").strip() == "0"
+            self._allow_download = allow_download
+            self._engine = self._build_engine()
+        return self._engine
+
+    def _verify_models(self) -> list[str]:
+        """있는 모델의 SHA-256을 대조해 불일치 파일은 지우고 오류를 낸다. 없는 파일 이름을 돌려준다."""
+        missing, bad = [], []
+        for name, expected in RAPIDOCR_MODEL_SHA256.items():
+            path = self.model_dir / name
+            if not path.is_file():
+                missing.append(name)
+                continue
+            digest = hashlib.sha256()
+            with path.open("rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(block)
+            if digest.hexdigest() != expected:
+                path.unlink()
+                bad.append(name)
+        if bad:
+            raise RuntimeError(f"RapidOCR 모델 SHA-256 불일치로 삭제함: {', '.join(bad)} ({self.model_dir})")
+        return missing
+
+    def _build_engine(self):
+        missing = self._verify_models()
+        if missing and not getattr(self, "_allow_download", False):
+            raise RuntimeError(
+                f"RapidOCR 모델 없음({', '.join(missing)}, {self.model_dir}) — 오프라인 기본값이라 "
+                "내려받지 않음. `uv run rag-mcp doctor --download-ocr-models`로 준비"
+            )
+        engine = self._create_engine()
+        if missing:
+            self._verify_models()  # 새로 받은 파일도 대조
+        return engine
+
+    def _create_engine(self):
+        try:
+            import truststore  # 사내망 TLS 프록시에서 첫 모델 다운로드용(embeddings.py와 같은 이유)
+
+            truststore.inject_into_ssl()
+        except ImportError:
+            pass
+        from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        engine = RapidOCR(
+            params={
+                "Global.model_root_dir": str(self.model_dir),
+                "Global.log_level": "warning",
+                # 방향 분류기(0/180°)가 숫자 줄을 뒤집어 "3,000,000원"을 "000'000'ε"로 읽은 실측이 있어 끈다.
+                # 업무 문서 스캔은 줄 단위로 뒤집힌 경우가 거의 없다.
+                "Global.use_cls": False,
+                "Det.ocr_version": OCRVersion.PPOCRV5,
+                "Det.model_type": ModelType.SERVER,
+                "Rec.lang_type": LangRec.KOREAN,
+                "Rec.ocr_version": OCRVersion.PPOCRV5,
+                "Rec.model_type": ModelType.MOBILE,
+            }
+        )
+        # rapidocr 3.x는 모델을 첫 인식 때 올린다. 여기서 미리 올려야 다운로드·로드 실패가
+        # load() 단계에서 드러나 tesseract 대체가 동작한다.
+        for name in ("_load_det_model", "_load_rec_model"):
+            if hasattr(engine, name):
+                getattr(engine, name)()
+        return engine
+
+    def recognize(self, image_path: Path) -> str:
+        result = self.load()(str(image_path))
+        return join_boxes_into_lines(getattr(result, "boxes", None), getattr(result, "txts", None))
+
+
+def engine_available(engine: str) -> bool:
+    if engine == "tesseract" and shutil.which("tesseract") is None:
+        return False
+    return all(importlib.util.find_spec(m) is not None for m in _ENGINE_MODULES[engine])
+
+
+def select_ocr_engine(
+    config: Config, *, available: Callable[[str], bool] | None = None
+) -> tuple[Optional[str], Optional[str]]:
+    """(쓸 엔진, 경고). 고른 엔진 → 나머지 엔진 순으로 설치된 첫 엔진을 쓴다."""
+    available = available or engine_available
+    wanted = config.ocr_engine.strip().lower()
+    warning = None
+    if wanted not in OCR_ENGINES:
+        warning = f"RAG_OCR_ENGINE={config.ocr_engine!r}은 지원하지 않음(tesseract|rapidocr)"
+        wanted = "rapidocr"
+    order = [wanted] + [e for e in OCR_ENGINES if e != wanted]
+    for engine in order:
+        if available(engine):
+            if engine != wanted:
+                warning = (warning + "; " if warning else "") + (
+                    f"{wanted} 미설치 → {engine}로 대체"
+                )
+            return engine, warning
+    missing = f"OCR 엔진 미설치: {', '.join(order)} — page_image(vision)만 사용"
+    return None, (warning + "; " if warning else "") + missing
+
+
+def get_ocr_backend(
+    config: Config, *, available: Callable[[str], bool] | None = None
+) -> tuple[Optional[OcrBackend], Optional[str]]:
     if config.ocr_mode == "off":
-        return None
+        return None, None
+    engine, warning = select_ocr_engine(config, available=available)
+    if warning:
+        print(f"[rag-mcp] OCR 경고: {warning}", file=sys.stderr, flush=True)
+    if engine == "rapidocr":
+        return RapidOcrBackend(rapidocr_model_dir(config)), warning
+    if engine == "tesseract":
+        return TesseractOcrBackend(lang=config.ocr_lang), warning
+    return None, warning
+
+
+def _load_rapidocr_or_fallback(
+    ocr: RapidOcrBackend, config: Config
+) -> tuple[Optional[OcrBackend], Optional[str]]:
+    """OCR할 쪽이 있을 때만 모델을 올린다. 실패(오프라인에 모델 없음 등)하면 tesseract로 대체."""
     try:
-        import pytesseract  # noqa: F401
-        from PIL import Image  # noqa: F401
-    except ImportError:
-        return None
-    return TesseractOcrBackend(lang=config.ocr_lang)
+        ocr.load()
+        return ocr, None
+    except Exception as e:  # 모델 다운로드·onnxruntime 로드 실패 모두
+        reason = f"RapidOCR 모델 준비 실패({e}) — `rag-mcp doctor` 안내 참고"
+    fallback = TesseractOcrBackend(lang=config.ocr_lang) if engine_available("tesseract") else None
+    reason += " → tesseract로 대체" if fallback is not None else " → OCR 생략"
+    print(f"[rag-mcp] OCR 경고: {reason}", file=sys.stderr, flush=True)
+    return fallback, reason
 
 
 def _refresh_chunk_flags(chunk: Chunk) -> None:
@@ -61,14 +265,25 @@ def augment_chunks_with_ocr(
     if config.ocr_mode == "off":
         return chunks, info
 
-    ocr = backend if backend is not None else get_ocr_backend(config)
+    ocr, warning = (backend, None) if backend is not None else get_ocr_backend(config)
     if ocr is None:
-        info["ocr_skipped"] = "pytesseract 미설치 — page_image(vision)만 사용"
+        info["ocr_skipped"] = warning or "OCR 엔진 미설치 — page_image(vision)만 사용"
         return chunks, info
+    if isinstance(ocr, RapidOcrBackend) and any(
+        c.page_image and chunk_needs_page_ocr(c, config) for c in chunks
+    ):
+        ocr, load_warning = _load_rapidocr_or_fallback(ocr, config)
+        warning = "; ".join(w for w in (warning, load_warning) if w) or None
+        if ocr is None:
+            info["ocr_skipped"] = warning
+            return chunks, info
+    if warning:
+        info["ocr_warning"] = warning
 
     info["ocr_backend"] = type(ocr).__name__
     page_cache: dict[str, str] = {}
     pages_done: set[int] = set()
+    errors: list[str] = []
 
     for chunk in chunks:
         if not chunk_needs_page_ocr(chunk, config):
@@ -80,8 +295,9 @@ def augment_chunks_with_ocr(
         if key not in page_cache:
             try:
                 page_cache[key] = ocr.recognize(Path(img)).strip()
-            except Exception:
+            except Exception as e:  # 한 쪽 실패로 색인 전체를 멈추지 않되, 이유는 남긴다
                 page_cache[key] = ""
+                errors.append(f"{chunk.page}쪽: {e}")
         ocr_text = page_cache[key]
         if ocr_text and _OCR_SEP.strip() not in chunk.text:
             chunk.text = chunk.text.rstrip() + _OCR_SEP + ocr_text
@@ -90,6 +306,9 @@ def augment_chunks_with_ocr(
             if chunk.page is not None:
                 pages_done.add(chunk.page)
 
+    if errors:
+        failed = f"OCR 실패 {len(errors)}쪽(첫 오류 {errors[0]})"
+        info["ocr_warning"] = "; ".join(w for w in (info.get("ocr_warning"), failed) if w)
     if page_cache and any(v for v in page_cache.values()):
         info["ocr_applied"] = True
         info["ocr_pages"] = sorted(pages_done)

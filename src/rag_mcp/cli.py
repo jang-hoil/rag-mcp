@@ -41,7 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("--embedding-model", default=None)
 
     sub.add_parser("status", help="컬렉션 상태")
-    sub.add_parser("doctor", help="로컬 OCR/Tesseract 실행 환경 진단")
+    p_doctor = sub.add_parser("doctor", help="로컬 OCR(Tesseract·RapidOCR) 실행 환경 진단")
+    p_doctor.add_argument(
+        "--download-ocr-models", action="store_true",
+        help="RapidOCR 모델을 data/models/rapidocr로 미리 내려받은 뒤 진단(인터넷 필요)",
+    )
     sub.add_parser("serve", help="MCP 서버 실행 (ingest와 동시 실행 금지)")
 
     p_eval = sub.add_parser("eval", help="검색 품질 평가(읽기 전용 골든셋 채점)")
@@ -78,8 +82,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         from .config import load_config
         from .doctor import check_ocr_environment
-        _print(check_ocr_environment(load_config()))
-        return 0
+        config = load_config()
+        download_error = None
+        if args.download_ocr_models:
+            try:
+                from .ocr import RapidOcrBackend, rapidocr_model_dir
+                RapidOcrBackend(rapidocr_model_dir(config)).load(allow_download=True)
+            except Exception as e:  # 오프라인·패키지 미설치도 트레이스백 대신 JSON으로 보고
+                download_error = f"{type(e).__name__}: {e}"
+        report = check_ocr_environment(config)
+        if download_error:
+            report = {**report, "ok": False, "download_error": download_error}
+        _print(report)
+        return 1 if download_error else 0
 
     from .service import RagService
     svc = RagService()
