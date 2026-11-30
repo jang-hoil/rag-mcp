@@ -79,7 +79,9 @@ uv sync
 
 이 한 줄이 전부입니다. 처음에는 검색용 모델(약 2GB)을 받느라 몇 분 걸립니다.
 
-OCR 파이썬 패키지도 함께 설치됩니다. 빼려면 `uv sync --no-group ocr`.
+OCR 패키지(기본 엔진 RapidOCR, 예비 Tesseract)도 함께 설치됩니다. 빼려면 `uv sync --no-group ocr`.
+RapidOCR 모델(약 100MB)은 처음 OCR할 때 내려받습니다. 인터넷이 없는 PC라면
+[운영가이드](운영가이드.md)의 "OCR 준비"를 보세요. 엔진은 `.env`의 `RAG_OCR_ENGINE`(`rapidocr`|`tesseract`)으로 고릅니다.
 
 ### 4. PDF 넣기
 
