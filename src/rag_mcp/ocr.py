@@ -26,6 +26,15 @@ _ENGINE_MODULES = {
 }
 
 
+# RapidOCR이 첫 사용 때 model_dir로 내려받는 파일(방향 분류기는 끄므로 불필요).
+RAPIDOCR_MODEL_FILES = ("ch_PP-OCRv5_det_server.onnx", "korean_PP-OCRv5_rec_mobile.onnx")
+
+
+def rapidocr_model_dir(config: Config) -> Path:
+    """venv 밖(data/models)에 두어 uv sync 재설치에도 모델이 남는다."""
+    return config.data_dir / "models" / "rapidocr"
+
+
 class OcrBackend(Protocol):
     def recognize(self, image_path: Path) -> str: ...
 
@@ -82,6 +91,12 @@ class RapidOcrBackend:
         self.model_dir = Path(model_dir)
         self._engine = engine
 
+    def load(self):
+        """엔진을 만든다(모델이 없으면 이때 내려받음). doctor --download-ocr-models도 이걸 쓴다."""
+        if self._engine is None:
+            self._engine = self._build_engine()
+        return self._engine
+
     def _build_engine(self):
         try:
             import truststore  # 사내망 TLS 프록시에서 첫 모델 다운로드용(embeddings.py와 같은 이유)
@@ -108,9 +123,7 @@ class RapidOcrBackend:
         )
 
     def recognize(self, image_path: Path) -> str:
-        if self._engine is None:
-            self._engine = self._build_engine()
-        result = self._engine(str(image_path))
+        result = self.load()(str(image_path))
         return join_boxes_into_lines(getattr(result, "boxes", None), getattr(result, "txts", None))
 
 
@@ -148,7 +161,7 @@ def get_ocr_backend(
     if warning:
         print(f"[rag-mcp] OCR 경고: {warning}", file=sys.stderr, flush=True)
     if engine == "rapidocr":
-        return RapidOcrBackend(config.data_dir / "models" / "rapidocr"), warning
+        return RapidOcrBackend(rapidocr_model_dir(config)), warning
     if engine == "tesseract":
         return TesseractOcrBackend(lang=config.ocr_lang), warning
     return None, warning
