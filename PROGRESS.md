@@ -30,7 +30,7 @@
 ## 재개 방법 (How to resume)
 1. 이 파일과 `CLAUDE.md`(또는 `AGENTS.md`), 필요하면 `../RAG_MCP_구현스펙_ClaudeCode.md`(스펙)를 읽는다.
 2. `git log --oneline`으로 마지막 커밋을 확인한다.
-3. `uv run --extra dev pytest -q`, `uv run --extra dev ruff check .`로 현재 통과 상태를 확인한다.
+3. `uv run pytest -q`, `uv run ruff check .`로 현재 통과 상태를 확인한다.
 4. 검증 루프(테스트 먼저 → 구현 → pytest 통과 → 작은 커밋)대로 진행한다.
 
 ## 현재 상태 (CURRENT STATE)

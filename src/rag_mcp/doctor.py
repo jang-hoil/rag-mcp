@@ -57,9 +57,9 @@ def check_ocr_environment(
     languages: list[str] = []
 
     if not pytesseract_found:
-        issues.append("pytesseract 미설치: uv sync --extra ocr 필요")
+        issues.append("pytesseract 미설치: uv sync 필요(--no-group ocr 없이)")
     if not pillow_found:
-        issues.append("Pillow 미설치: uv sync --extra ocr 필요")
+        issues.append("Pillow 미설치: uv sync 필요(--no-group ocr 없이)")
     if tesseract_path is None:
         issues.append("tesseract 실행파일 없음: winget install --id UB-Mannheim.TesseractOCR 필요")
     else:

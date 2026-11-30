@@ -29,7 +29,7 @@ class TesseractOcrBackend:
             from PIL import Image
         except ImportError as e:
             raise RuntimeError(
-                "페이지 OCR에 pytesseract/Pillow가 필요합니다: uv sync --extra ocr"
+                "페이지 OCR에 pytesseract/Pillow가 필요합니다: uv sync (--no-group ocr 없이)"
             ) from e
         return pytesseract.image_to_string(Image.open(image_path), lang=self.lang) or ""
 

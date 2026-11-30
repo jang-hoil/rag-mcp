@@ -22,7 +22,7 @@
 ## 환경
 - Python: **uv + 3.11** (.venv). 3.13은 torch 설치 리스크로 회피.
 - Java 21 (OpenDataLoader JVM). pdftoppm 없음 → **pymupdf 폴백** 사용.
-- 명령: `uv run --extra dev pytest -q`, `uv run --extra dev ruff check .`, `uv run rag-mcp ...`
+- 명령: `uv run pytest -q`, `uv run ruff check .`, `uv run rag-mcp ...`
 
 ## 진행 상태
 **매 세션 시작 시 `PROGRESS.md`를 먼저 읽을 것.** 현재 상태·다음 할 일·재개 방법이 거기 있다(마일스톤 0~7은 완료).

@@ -13,7 +13,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
-      - run: uv sync --locked --extra dev
+      - run: uv sync --locked
       - run: uv run ruff check .
       # 테스트는 FakeEmbeddingBackend(tests/conftest.py)로 모델 없이 돈다.
       # 실제 모델·서버 spawn 테스트는 환경변수 게이트로 자동 skip.
