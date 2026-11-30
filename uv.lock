@@ -1144,7 +1144,7 @@ dependencies = [
     { name = "truststore" },
 ]
 
-[package.optional-dependencies]
+[package.dev-dependencies]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
@@ -1160,17 +1160,22 @@ requires-dist = [
     { name = "kiwipiepy", specifier = ">=0.18.0" },
     { name = "mcp", specifier = ">=2,<3" },
     { name = "opendataloader-pdf", specifier = ">=0.1.0" },
-    { name = "pillow", marker = "extra == 'ocr'", specifier = ">=10.0.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pymupdf", specifier = ">=1.24.0" },
-    { name = "pytesseract", marker = "extra == 'ocr'", specifier = ">=0.3.10" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "qdrant-client", specifier = ">=1.12.0" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "sentence-transformers", specifier = ">=3.0.0" },
     { name = "truststore", specifier = ">=0.10.0" },
 ]
-provides-extras = ["dev", "ocr"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.0.0" },
+    { name = "ruff", specifier = ">=0.8.0" },
+]
+ocr = [
+    { name = "pillow", specifier = ">=10.0.0" },
+    { name = "pytesseract", specifier = ">=0.3.10" },
+]
 
 [[package]]
 name = "referencing"
