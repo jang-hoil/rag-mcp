@@ -526,7 +526,13 @@ class RagService:
                     "document_id": document_id,
                 }
             model = indexed["embedding_model"]
-        return self._indexer(model, document_id).delete_document(document_id)
+        result = self._indexer(model, document_id).delete_document(document_id)
+        with self._resource_lock:
+            for key in [k for k in self._retrievers if k[1] == document_id]:
+                self._retrievers.pop(key, None)
+            for key in [k for k in self._indexers if k[1] == document_id]:
+                self._indexers.pop(key, None)
+        return result
 
     def reindex_document(self, document_id: str, reparse: bool = False) -> dict:
         token, busy = self._reserve_mutation("reindex_document")

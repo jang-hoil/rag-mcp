@@ -96,6 +96,13 @@ def load_page_images(
             f"dpi는 {_MIN_PAGE_IMAGE_DPI} 이상 {_MAX_PAGE_IMAGE_DPI} 이하의 정수여야 합니다"
         )
 
+    manifest = manifests.read(document_id)
+    if manifest is None:
+        raise ValueError(
+            f"등록되지 않았거나 삭제된 문서입니다: {document_id}. "
+            "list_documents로 현재 색인된 문서를 확인하세요."
+        )
+
     pages_dir = config.pages_dir(document_id)
     page_paths = {
         page: pages_dir / f"p{page}.png"
@@ -113,18 +120,14 @@ def load_page_images(
     if missing_pages and not render_missing:
         return None
 
-    # 캐시가 모두 있으면 매니페스트와 PDF 경로조차 확인하지 않는다. 원본 경로가 끊긴
-    # 문서도 이미 렌더된 페이지는 계속 볼 수 있어야 한다.
+    # 등록된 문서에서 캐시가 모두 있으면 원본 PDF 경로가 끊겼더라도 캐시만으로 반환한다.
     if missing_pages:
-        manifest = manifests.read(document_id)
         # 옛 WSL 경로(`/mnt/d/...`)로 기록된 문서도 파일이 제자리에 있으면 되살린다.
-        source_path = resolve_source_path(
-            manifest.source_path if manifest is not None else None
-        )
+        source_path = resolve_source_path(manifest.source_path)
         if source_path is None or not source_path.exists():
             # 해석 결과가 아니라 **매니페스트에 기록된 원문**을 보여준다. 옛 WSL 경로처럼
             # 기록 자체가 낡은 경우가 있어, 사용자가 무엇을 고쳐야 할지 알아야 한다.
-            recorded = manifest.source_path if manifest is not None else None
+            recorded = manifest.source_path
             pdf_display = recorded or "매니페스트에 기록 없음"
             cache_display = ", ".join(
                 str(page_paths[page])

@@ -30,6 +30,7 @@ class StorageBusyError(RuntimeError):
 # chunk_id → 안정 포인트 UUID (재색인 멱등)
 _NAMESPACE = uuid.UUID("a7f3c1e2-0b4d-4e6a-9c8f-1234567890ab")
 QDRANT_SERVER_TIMEOUT_SECONDS = 60
+UPSERT_BATCH_SIZE = 128
 
 
 def point_id_for(chunk_id: str) -> str:
@@ -129,6 +130,14 @@ class VectorStore:
             except Exception:
                 pass
 
+    def _upsert_points_locked(self, points: list[models.PointStruct]) -> None:
+        """대형 문서의 요청 크기·타임아웃 초과를 피하기 위해 배치 단위로 upsert한다."""
+        for start in range(0, len(points), UPSERT_BATCH_SIZE):
+            self.client.upsert(
+                collection_name=self.collection,
+                points=points[start : start + UPSERT_BATCH_SIZE],
+            )
+
     # --- 색인 ---
     def upsert_chunks(
         self,
@@ -175,7 +184,7 @@ class VectorStore:
         with self._lock:
             self._ensure_collection_locked()
             if points:
-                self.client.upsert(collection_name=self.collection, points=points)
+                self._upsert_points_locked(points)
         return len(points)
 
     def delete_document(self, document_id: str) -> None:
@@ -302,16 +311,15 @@ class VectorStore:
                 rollback_errors = []
                 if old_points:
                     try:
-                        self.client.upsert(
-                            collection_name=self.collection,
-                            points=[
+                        self._upsert_points_locked(
+                            [
                                 models.PointStruct(
                                     id=point.id,
                                     vector=point.vector,
                                     payload=point.payload,
                                 )
                                 for point in old_points
-                            ],
+                            ]
                         )
                     except Exception as restore_error:
                         rollback_errors.append(("restore old points", restore_error))

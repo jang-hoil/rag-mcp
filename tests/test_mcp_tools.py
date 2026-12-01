@@ -972,3 +972,60 @@ def test_reindex_reparse_refreshes_ocr_meta(svc, monkeypatch, tmp_path):
     monkeypatch.setattr("rag_mcp.pipeline.parse_and_chunk", fake_parse_no_ocr)
     assert svc.reindex_document("o1", reparse=True)["ok"] is True
     assert "ocr" not in svc.manifests.read("o1").meta, "OCR 없는 재파싱인데 옛 meta.ocr가 남음"
+
+
+def test_reindex_reparse_clears_ocr_meta_even_without_user_metadata(svc, monkeypatch, tmp_path):
+    """사용자 추가 메타가 없는 문서에서도 OCR 없이 재파싱하면 옛 meta.ocr가 제거된다 (H-2)."""
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.7\n")
+    svc.ingest_chunks(
+        "o_only_ocr",
+        [Chunk(chunk_id="o_only_ocr::c0", document_id="o_only_ocr", text="옛 본문", fiscal_year=2026)],
+        source_path=str(pdf),
+        metadata={"ocr": {"ocr_backend": "TesseractOcrBackend"}},
+    )
+    assert "ocr" in svc.manifests.read("o_only_ocr").meta
+
+    def fake_parse_no_ocr(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
+        return (
+            [Chunk(chunk_id=f"{doc_id}::c0", document_id=doc_id, text="새 본문", fiscal_year=fiscal_year)],
+            {"doc_name": doc_name, "fiscal_year": fiscal_year},
+        )
+
+    monkeypatch.setattr("rag_mcp.pipeline.parse_and_chunk", fake_parse_no_ocr)
+    assert svc.reindex_document("o_only_ocr", reparse=True)["ok"] is True
+    assert svc.manifests.read("o_only_ocr").meta == {}
+
+    # ingest_pdf 덮어쓰기 시에도 메타·OCR 없이 재색인하면 옛 meta가 제거된다.
+    svc.ingest_chunks(
+        "o_only_ocr",
+        [Chunk(chunk_id="o_only_ocr::c0", document_id="o_only_ocr", text="옛 본문", fiscal_year=2026)],
+        source_path=str(pdf),
+        metadata={"ocr": {"ocr_backend": "RapidOcrBackend"}},
+    )
+    assert svc.ingest_pdf(str(pdf), document_id="o_only_ocr")["ok"] is True
+    assert svc.manifests.read("o_only_ocr").meta == {}
+
+
+def test_delete_document_removes_parsed_dir_and_evicts_service_caches(svc, tmp_path):
+    """delete_document는 parsed/{id}/ 폴더와 서비스 캐시까지 정리한다 (H-5)."""
+    svc.ingest_chunks(
+        "del_doc",
+        [Chunk(chunk_id="del_doc::c0", document_id="del_doc", text="삭제 대상 본문", fiscal_year=2026)],
+    )
+    parsed_dir = svc.config.parsed_doc_dir("del_doc")
+    pages_dir = svc.config.pages_dir("del_doc")
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    (parsed_dir / "del_doc.json").write_text("{}", encoding="utf-8")
+    (pages_dir / "p1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    # 검색을 한 번 실행해 _retrievers 캐시에도 적재
+    assert svc.search_documents("삭제 대상", document_id="del_doc")
+    assert any(doc == "del_doc" for _, doc in svc._retrievers)
+    assert any(doc == "del_doc" for _, doc in svc._indexers)
+
+    res = svc.delete_document("del_doc", confirm=True)
+
+    assert res["ok"] is True
+    assert not parsed_dir.exists()
+    assert not any(doc == "del_doc" for _, doc in svc._retrievers)
+    assert not any(doc == "del_doc" for _, doc in svc._indexers)

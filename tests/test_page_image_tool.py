@@ -35,10 +35,11 @@ def _write_png(path: Path, *, width: int = 640, height: int = 480) -> None:
 def test_get_page_image_uses_cache_without_opening_pdf(
     tmp_path, fake_backend, monkeypatch
 ):
-    """원본 PDF와 매니페스트가 없어도 남은 PNG 캐시만으로 이미지를 반환한다."""
+    """등록된 문서의 원본 PDF 경로가 끊겨도 남은 PNG 캐시만으로 이미지를 반환한다."""
     from rag_mcp import page_images as page_images_module
 
     svc = _service(tmp_path, fake_backend)
+    svc.manifests.update("공직윤리", status="done", source_path=str(tmp_path / "missing.pdf"))
     cached = svc.config.pages_dir("공직윤리") / "p11.png"
     _write_png(cached)
 
@@ -59,6 +60,16 @@ def test_get_page_image_uses_cache_without_opening_pdf(
     assert page["width"] == 320
     assert page["height"] == 240
     assert page["image"].startswith(b"\x89PNG")
+
+
+def test_get_page_image_blocks_unregistered_or_deleted_document_cache(tmp_path, fake_backend):
+    """매니페스트가 없는(미등록·삭제) 문서는 디스크에 캐시 PNG가 남아 있어도 열람을 차단한다 (H-5)."""
+    svc = _service(tmp_path, fake_backend)
+    cached = svc.config.pages_dir("삭제문서") / "p1.png"
+    _write_png(cached)
+
+    with pytest.raises(ValueError, match="등록되지 않았거나 삭제된 문서"):
+        svc.get_page_image("삭제문서", 1)
 
 
 def test_get_page_image_renders_only_missing_pages_with_requested_dpi(
