@@ -85,6 +85,10 @@ def load_dotenv(dotenv_path: Path | None = None) -> dict[str, str]:
         return {}
     try:
         text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f".env 파일({path})을 UTF-8로 읽지 못했습니다. UTF-8로 저장해 주세요."
+        ) from exc
     except OSError:
         return {}
 
