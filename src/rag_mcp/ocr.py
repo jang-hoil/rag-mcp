@@ -348,6 +348,22 @@ def _refresh_chunk_flags(chunk: Chunk) -> None:
     chunk.has_code = has_code(chunk.text)
 
 
+def _chunk_ocr_targets(chunk: Chunk) -> list[tuple[Optional[int], str]]:
+    """청크가 OCR해야 할 (쪽번호, 이미지 경로) 목록. 병합 다쪽 표의 모든 쪽을 포함한다."""
+    page_images = chunk.meta.get("page_images")
+    if isinstance(page_images, list) and page_images:
+        raw_pages = chunk.meta.get("pages")
+        pages: list[Optional[int]] = (
+            [int(p) for p in raw_pages]
+            if isinstance(raw_pages, list) and len(raw_pages) == len(page_images)
+            else [chunk.page] * len(page_images)
+        )
+        return [(p, str(img)) for p, img in zip(pages, page_images) if img]
+    if chunk.page_image:
+        return [(chunk.page, chunk.page_image)]
+    return []
+
+
 def augment_chunks_with_ocr(
     chunks: list[Chunk],
     config: Config,
@@ -364,7 +380,7 @@ def augment_chunks_with_ocr(
         info["ocr_skipped"] = warning or "OCR 엔진 미설치 — page_image(vision)만 사용"
         return chunks, info
     if isinstance(ocr, RapidOcrBackend) and any(
-        c.page_image and chunk_needs_page_ocr(c, config) for c in chunks
+        _chunk_ocr_targets(c) and chunk_needs_page_ocr(c, config) for c in chunks
     ):
         ocr, load_warning = _load_rapidocr_or_fallback(ocr, config)
         warning = "; ".join(w for w in (warning, load_warning) if w) or None
@@ -382,23 +398,30 @@ def augment_chunks_with_ocr(
     for chunk in chunks:
         if not chunk_needs_page_ocr(chunk, config):
             continue
-        img = chunk.page_image
-        if not img:
+        targets = _chunk_ocr_targets(chunk)
+        if not targets:
             continue
-        key = str(Path(img).resolve()) if Path(img).exists() else str(img)
-        if key not in page_cache:
-            try:
-                page_cache[key] = ocr.recognize(Path(img)).strip()
-            except Exception as e:  # 한 쪽 실패로 색인 전체를 멈추지 않되, 이유는 남긴다
-                page_cache[key] = ""
-                errors.append(f"{chunk.page}쪽: {e}")
-        ocr_text = page_cache[key]
-        if ocr_text and _OCR_SEP.strip() not in chunk.text:
-            chunk.text = chunk.text.rstrip() + _OCR_SEP + ocr_text
+        chunk_ocr_parts: list[str] = []
+        chunk_pages_with_ocr: list[int] = []
+        for page_no, img in targets:
+            key = str(Path(img).resolve()) if Path(img).exists() else str(img)
+            if key not in page_cache:
+                try:
+                    page_cache[key] = ocr.recognize(Path(img)).strip()
+                except Exception as e:  # 한 쪽 실패로 색인 전체를 멈추지 않되, 이유는 남긴다
+                    page_cache[key] = ""
+                    errors.append(f"{page_no}쪽: {e}")
+            ocr_text = page_cache[key]
+            if ocr_text:
+                chunk_ocr_parts.append(ocr_text)
+                if page_no is not None:
+                    chunk_pages_with_ocr.append(page_no)
+        combined_ocr = "\n".join(chunk_ocr_parts)
+        if combined_ocr and _OCR_SEP.strip() not in chunk.text:
+            chunk.text = chunk.text.rstrip() + _OCR_SEP + combined_ocr
             _refresh_chunk_flags(chunk)
             chunk.meta = {**chunk.meta, "ocr_applied": True}
-            if chunk.page is not None:
-                pages_done.add(chunk.page)
+            pages_done.update(chunk_pages_with_ocr)
 
     if errors:
         failed = f"OCR 실패 {len(errors)}쪽(첫 오류 {errors[0]})"

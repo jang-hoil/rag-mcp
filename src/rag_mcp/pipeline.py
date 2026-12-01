@@ -13,6 +13,15 @@ from .page_render import render_pages
 from .pdf_parser import parse_pdf
 
 
+def _chunk_pages(chunk: Chunk) -> list[int]:
+    raw_pages = chunk.meta.get("pages")
+    if isinstance(raw_pages, list) and raw_pages:
+        pages = [int(p) for p in raw_pages if isinstance(p, int) and p > 0]
+        if pages:
+            return pages
+    return [chunk.page] if chunk.page else []
+
+
 def parse_and_chunk(
     pdf_path: str | Path,
     document_id: str,
@@ -41,12 +50,21 @@ def parse_and_chunk(
         config=config,
     )
 
-    need_pages = {c.page for c in chunks if c.needs_image and c.page}
+    need_pages: set[int] = set()
+    for chunk in chunks:
+        if chunk.needs_image:
+            need_pages.update(_chunk_pages(chunk))
     if need_pages:
         page_paths = render_pages(pdf_path, document_id, config, need_pages)
         for chunk in chunks:
-            if chunk.needs_image and chunk.page in page_paths:
+            if not chunk.needs_image:
+                continue
+            if chunk.page in page_paths:
                 chunk.page_image = page_paths[chunk.page]
+            pages = _chunk_pages(chunk)
+            chunk_images = [page_paths[p] for p in pages if p in page_paths]
+            if len(chunk_images) > 1:
+                chunk.meta = {**chunk.meta, "page_images": chunk_images}
 
     chunks, ocr_info = augment_chunks_with_ocr(chunks, config)
     if any(ocr_info.get(k) for k in ("ocr_applied", "ocr_skipped", "ocr_warning")):
