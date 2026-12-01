@@ -77,11 +77,11 @@ cd "RAG MCP"
 uv sync
 ```
 
-이 한 줄이 전부입니다. 처음에는 검색용 모델(약 2GB)을 받느라 몇 분 걸립니다.
+파이썬 패키지와 OCR 패키지(기본 엔진 RapidOCR, 예비 Tesseract)가 함께 설치됩니다(OCR 패키지를 빼려면 `uv sync --no-group ocr`).
 
-OCR 패키지(기본 엔진 RapidOCR, 예비 Tesseract)도 함께 설치됩니다. 빼려면 `uv sync --no-group ocr`.
-RapidOCR 모델(약 100MB)은 `uv run rag-mcp doctor --download-ocr-models`로 한 번 받습니다. 인터넷이 없는 PC라면
-[운영가이드](운영가이드.md)의 "OCR 준비"를 보세요. 엔진은 `.env`의 `RAG_OCR_ENGINE`(`rapidocr`|`tesseract`)으로 고릅니다.
+검색용 임베딩 모델(`nlpai-lab/KURE-v1`, 약 2GB)은 `uv sync`에서 내려받지 않습니다. 기본값이 오프라인(`RAG_HF_OFFLINE=1`)이므로 캐시가 없는 신규 PC에서는 첫 색인·검색 전에 한 번만 `RAG_HF_OFFLINE=0`을 지정해 모델을 캐시(`~/.cache/huggingface`)에 받아 두세요.
+
+RapidOCR 모델(약 100MB)은 `uv run rag-mcp doctor --download-ocr-models`로 한 번 받습니다. 인터넷이 없는 PC라면 [운영가이드](운영가이드.md)의 "OCR 준비"를 보세요. 프로젝트 루트의 `.env` 파일은 서버·CLI 실행 시 자동으로 읽으며(프로세스 환경변수가 우선), OCR 엔진은 `.env`의 `RAG_OCR_ENGINE`(`rapidocr`|`tesseract`)으로 고릅니다.
 
 ### 4. PDF 넣기
 
@@ -413,11 +413,16 @@ PDF ─► 문단·표 단위로 잘라 저장 ─► 질문 ─► 비슷한 �
 | | |
 |---|---|
 | OS | Windows (Linux·macOS도 동작) |
-| Python | 3.11 |
+| Python | 3.11 권장 (3.11~3.12 지원, `pyproject.toml` 기준 `>=3.11,<3.13`) |
 | 디스크 | 모델 약 2GB + 문서당 수십 MB |
 | 메모리 | 4GB 이상 권장 |
-| 인터넷 | 최초 준비 때만(`uv sync`, 임베딩 모델, `doctor --download-ocr-models`) |
+| 인터넷 | 최초 준비 때만(`uv sync`, `RAG_HF_OFFLINE=0`으로 KURE-v1 최초 다운로드, `doctor --download-ocr-models`) |
 
 ## 라이선스
 
-MIT
+이 저장소의 소스 코드는 **MIT License**([LICENSE](./LICENSE))로 배포됩니다.
+
+다만 필수 런타임 의존성에 다음 카피레프트 라이브러리가 포함되어 있으므로, **`.venv` 묶음 재배포**나 **네트워크 서비스(원격 MCP 서버)로 제공**할 때는 각 라이선스 의무를 확인해야 합니다(자세한 목록은 [운영가이드.md](운영가이드.md#라이선스) 참고).
+
+- **`pymupdf` (PyMuPDF)**: **AGPL-3.0** / Artifex 상용 이중 라이선스 — 네트워크 서비스 제공·재배포 시 소스 공개 의무 또는 상용 라이선스 필요
+- **`kiwipiepy`**: **LGPL-3.0** — 재배포 시 LGPL-3.0 라이선스 고지 및 동적 링크/교체 가능성 유지 필요

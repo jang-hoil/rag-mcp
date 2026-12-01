@@ -69,7 +69,7 @@ stdio 방식으로 등록하는 절차. 아래 내용은 실제 stdio 핸드셰�
    → 컬렉션 상태 JSON(points/dimension 등)이 나오면 정상.
 3. OCR 사전 점검(선택):
    ```
-   uv --directory "C:\\Users\\Owner\\Desktop\\RAG MCP" run rag-mcp doctor
+   uv --directory "C:\Users\Owner\Desktop\RAG MCP" run rag-mcp doctor
    ```
    → `ok=false`면 `issues`를 본다. 기본 엔진 RapidOCR은 모델 파일(`data/models/rapidocr`), Tesseract는 실행파일·`kor+eng` 언어팩을 확인.
 4. JSON 유효성(편집 후 깨지면 모든 MCP 서버가 로드 실패):

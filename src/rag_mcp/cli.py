@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         "--download-ocr-models", action="store_true",
         help="RapidOCR 모델을 data/models/rapidocr로 미리 내려받은 뒤 진단(인터넷 필요)",
     )
-    sub.add_parser("serve", help="MCP 서버 실행 (ingest와 동시 실행 금지)")
+    sub.add_parser("serve", help="MCP 서버 실행 (local 모드는 ingest와 동시 실행 금지)")
 
     p_eval = sub.add_parser("eval", help="검색 품질 평가(읽기 전용 골든셋 채점)")
     p_eval.add_argument("goldset", help="JSONL 골든셋 경로 (예: eval/goldset.jsonl)")
@@ -59,8 +59,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # serve는 MCP 의존만 로딩
     if args.cmd == "serve":
+        from .config import load_config
         from .server import main as serve_main
-        print("[rag-mcp] MCP 서버 시작 (ingest 동시 실행 금지 — local 파일락)", file=sys.stderr)
+
+        cfg = load_config()
+        if cfg.qdrant_mode == "server":
+            print(f"[rag-mcp] MCP 서버 시작 (Qdrant server 모드: {cfg.qdrant_url})", file=sys.stderr)
+        else:
+            print("[rag-mcp] MCP 서버 시작 (local 모드: ingest 동시 실행 금지 — 파일락)", file=sys.stderr)
         serve_main()
         return 0
 
