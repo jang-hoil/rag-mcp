@@ -321,18 +321,169 @@ def test_rapidocr_model_hashes_match_rapidocr_registry():
 
     import yaml
 
-    from rag_mcp.ocr import RAPIDOCR_MODEL_SHA256
+    from rag_mcp.ocr import RAPIDOCR_MODEL_SHA256, RAPIDOCR_MODEL_URLS
 
     text = importlib.resources.files("rapidocr").joinpath("default_models.yaml").read_text(encoding="utf-8")
-    found = {}
+    found_hashes = {}
+    found_urls = {}
 
     def walk(node):
         if isinstance(node, dict):
             url = node.get("model_dir")
             if isinstance(url, str) and url.rsplit("/", 1)[-1] in RAPIDOCR_MODEL_SHA256 and "/onnx/" in url:
-                found[url.rsplit("/", 1)[-1]] = node.get("SHA256")
+                name = url.rsplit("/", 1)[-1]
+                found_hashes[name] = node.get("SHA256")
+                found_urls[name] = url
             for v in node.values():
                 walk(v)
 
     walk(yaml.safe_load(text))
-    assert found == RAPIDOCR_MODEL_SHA256
+    assert found_hashes == RAPIDOCR_MODEL_SHA256
+    assert found_urls == RAPIDOCR_MODEL_URLS
+
+
+def test_rapidocr_download_verifies_sha256_before_create_engine(monkeypatch, tmp_path):
+    """최초 다운로드 시 SHA-256 불일치 파일은 _create_engine(onnxruntime 로드) 전에 차단·삭제된다."""
+    import rag_mcp.ocr as ocr_mod
+
+    create_called = []
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_create_engine", lambda self: create_called.append(1))
+
+    def fake_fetch(self, url: str, dest_part: Path) -> None:
+        dest_part.write_bytes(b"corrupted-onnx-payload")
+
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_fetch_url_to_file", fake_fetch)
+
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        RapidOcrBackend(tmp_path).load(allow_download=True)
+
+    assert create_called == [], "해시 불일치 모델이 있는데 엔진 초기화를 호출함"
+    assert list(tmp_path.iterdir()) == [], "임시 또는 불일치 파일이 남음"
+
+
+def test_rapidocr_download_interruption_cleans_temp_file_and_skips_engine(monkeypatch, tmp_path):
+    """다운로드 중단 시 임시 파일을 정리하고 대상 파일·엔진 로드를 남기지 않는다."""
+    import rag_mcp.ocr as ocr_mod
+
+    create_called = []
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_create_engine", lambda self: create_called.append(1))
+
+    def interrupted_fetch(self, url: str, dest_part: Path) -> None:
+        dest_part.write_bytes(b"partial-bytes")
+        raise ConnectionError("connection reset")
+
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_fetch_url_to_file", interrupted_fetch)
+
+    with pytest.raises(ConnectionError, match="connection reset"):
+        RapidOcrBackend(tmp_path).load(allow_download=True)
+
+    assert create_called == []
+    assert list(tmp_path.iterdir()) == [], "중단된 임시 파일이 남음"
+
+
+def test_rapidocr_download_places_verified_models_before_engine_init(monkeypatch, tmp_path):
+    """정상 다운로드 시 해시 검증과 원자적 배치가 끝난 뒤에야 _create_engine을 호출한다."""
+    import hashlib
+    import rag_mcp.ocr as ocr_mod
+
+    payloads = {
+        name: f"valid-model-{name}".encode("utf-8")
+        for name in ocr_mod.RAPIDOCR_MODEL_FILES
+    }
+    fake_hashes = {
+        name: hashlib.sha256(data).hexdigest()
+        for name, data in payloads.items()
+    }
+    monkeypatch.setattr(ocr_mod, "RAPIDOCR_MODEL_SHA256", fake_hashes)
+    monkeypatch.setattr(ocr_mod, "RAPIDOCR_MODEL_FILES", tuple(fake_hashes))
+
+    def fake_fetch(self, url: str, dest_part: Path) -> None:
+        name = url.rsplit("/", 1)[-1]
+        dest_part.write_bytes(payloads[name])
+
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_fetch_url_to_file", fake_fetch)
+
+    observed_files = []
+
+    def fake_create_engine(self):
+        observed_files.extend(sorted(p.name for p in self.model_dir.iterdir()))
+        return lambda p: None
+
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_create_engine", fake_create_engine)
+
+    RapidOcrBackend(tmp_path).load(allow_download=True)
+    assert observed_files == sorted(fake_hashes)
+
+
+def test_rapidocr_raises_if_models_still_missing_after_download(monkeypatch, tmp_path):
+    import rag_mcp.ocr as ocr_mod
+
+    create_called = []
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_download_missing_models", lambda self, missing: None)
+    monkeypatch.setattr(ocr_mod.RapidOcrBackend, "_create_engine", lambda self: create_called.append(1))
+
+    with pytest.raises(RuntimeError, match="누락"):
+        RapidOcrBackend(tmp_path).load(allow_download=True)
+    assert create_called == []
+
+
+def test_tesseract_engine_available_requires_kor_language(monkeypatch):
+    import subprocess
+    import rag_mcp.ocr as ocr_mod
+
+    monkeypatch.setattr(ocr_mod.shutil, "which", lambda name: "C:/Tesseract/tesseract.exe")
+    monkeypatch.setattr(ocr_mod.importlib.util, "find_spec", lambda name: object())
+
+    def only_eng(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 0, stdout="List of available languages:\neng\n", stderr="")
+
+    monkeypatch.setattr(ocr_mod.subprocess, "run", only_eng)
+    assert ocr_mod.engine_available("tesseract") is False
+
+    def with_kor(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 0, stdout="List of available languages:\neng\nkor\n", stderr="")
+
+    monkeypatch.setattr(ocr_mod.subprocess, "run", with_kor)
+    assert ocr_mod.engine_available("tesseract") is True
+
+
+def test_tesseract_recognize_closes_image_handle(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    closed = []
+
+    class FakeImage:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            closed.append(True)
+            return False
+
+    fake_pil = types.ModuleType("PIL")
+    fake_image_mod = types.ModuleType("PIL.Image")
+    fake_image_mod.open = lambda p: FakeImage()
+    fake_pil.Image = fake_image_mod
+
+    fake_pytesseract = types.ModuleType("pytesseract")
+    fake_pytesseract.image_to_string = lambda img, lang="kor+eng": "테스트 텍스트"
+
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+    monkeypatch.setitem(sys.modules, "pytesseract", fake_pytesseract)
+
+    out = TesseractOcrBackend("kor+eng").recognize(tmp_path / "dummy.png")
+    assert out == "테스트 텍스트"
+    assert closed == [True]
+
+
+def test_join_boxes_clamps_extreme_slope():
+    # 극단적 기울기(예: 세로쓰기·회전 상자 slope=2.0)가 그대로 적용되면 오른쪽 아래 상자가
+    # 윗줄보다 위로 역전된다. slope를 ±0.15로 클램핑하면 위→아래 순서가 보존된다.
+    boxes = [
+        [[10, 100], [20, 120], [20, 140], [10, 120]],   # slope = +2.0, 상단
+        [[800, 500], [810, 520], [810, 540], [800, 520]],  # slope = +2.0, 하단 오른쪽
+    ]
+    txts = ["상단", "하단"]
+    assert join_boxes_into_lines(boxes, txts).splitlines() == ["상단", "하단"]
