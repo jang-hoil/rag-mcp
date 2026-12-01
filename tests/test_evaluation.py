@@ -93,3 +93,28 @@ def test_load_cases(tmp_path):
     assert cs[0].type == "amount" and cs[0].expect_substrings == ["1"]
     assert cs[0].id == "a"  # id 미지정 → query에서 파생
     assert cs[1].id == "x"
+
+
+def test_evaluate_ignores_diagnostic_entries():
+    """검색 결과 리스트에 섞인 diagnostic 항목은 결과 수·순위 집계에서 제외한다 (M-7)."""
+    cases = [
+        EvalCase(id="q_diag_only", query="필터링됨", expect_substrings=["없음"]),
+        EvalCase(id="q_with_notice", query="희소검색", type="code", expect_substrings=["201-01"]),
+    ]
+    canned = {
+        "필터링됨": [{"diagnostic": {"message": "임계값 미달"}}],
+        "희소검색": [
+            {"diagnostic": {"message": "sparse 안내"}},
+            _r("d::c0", "201-01 일반수용비"),
+        ],
+    }
+
+    summary = evaluate(lambda q, k, fy=None: canned[q], cases, fetch_k=10, ks=(1, 5))
+
+    diag_only = summary["per_case"][0]
+    with_notice = summary["per_case"][1]
+    assert diag_only["num_results"] == 0
+    assert diag_only["first_hit_rank"] is None
+    assert with_notice["num_results"] == 1
+    assert with_notice["first_hit_rank"] == 1
+    assert with_notice["numeric_surfaced"] is True

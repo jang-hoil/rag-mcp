@@ -52,7 +52,7 @@ def test_active_ingest_rejects_delete_and_reindex_but_allows_search(
 ):
     _seed(svc)
     pdf = tmp_path / "slow.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     started = threading.Event()
     release = threading.Event()
 
@@ -82,7 +82,7 @@ def test_active_ingest_rejects_delete_and_reindex_but_allows_search(
 
 def test_submit_ingest_returns_job_immediately_and_completes(svc, tmp_path, monkeypatch):
     pdf = tmp_path / "bg.pdf"
-    pdf.write_text("dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
 
     def fake_ingest(path, **kw):
         time.sleep(0.05)  # 색인이 즉시 끝나지 않음을 흉내
@@ -117,7 +117,7 @@ def test_ingest_status_unknown_job(svc):
 
 def test_submit_ingest_records_error(svc, tmp_path, monkeypatch):
     pdf = tmp_path / "err.pdf"
-    pdf.write_text("dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
 
     def boom(path, **kw):
         raise RuntimeError("색인 폭발")
@@ -133,7 +133,7 @@ def test_submit_ingest_records_error(svc, tmp_path, monkeypatch):
 def test_submit_ingest_propagates_ingest_failure(svc, tmp_path, monkeypatch):
     # ingest_pdf가 예외 없이 ok=False를 반환하는 경우(예: 파싱 실패)도 job error로 기록
     pdf = tmp_path / "f.pdf"
-    pdf.write_text("dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
     monkeypatch.setattr(
         svc, "_ingest_pdf_unlocked", lambda path, **kw: {"ok": False, "error": "파싱 실패"}
     )
@@ -146,7 +146,7 @@ def test_submit_ingest_propagates_ingest_failure(svc, tmp_path, monkeypatch):
 def test_submit_ingest_rejects_concurrent(svc, tmp_path, monkeypatch):
     # Qdrant local은 단일 writer 전제 → 동시 ingest 1개만 허용
     pdf = tmp_path / "c.pdf"
-    pdf.write_text("dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
     gate = threading.Event()
 
     def slow(path, **kw):

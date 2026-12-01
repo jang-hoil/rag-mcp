@@ -188,3 +188,40 @@ def test_set_source_path_force_overrides_mismatch(svc, tmp_path):
 
     assert res["ok"] is True
     assert Path(svc.manifests.read("doc").source_path) == wrong.resolve()
+
+
+def test_set_source_path_rejects_corrupt_or_non_pdf_unless_forced(svc, tmp_path):
+    """손상 파일·비-PDF 파일은 _pdf_page_count가 None이어도 force=False면 거부한다 (H-7)."""
+    old = _pdf(tmp_path / "old.pdf", pages=3)
+    _seed(svc, "doc", str(old), pages_recorded=3)
+    bad = tmp_path / "not_a_pdf.txt"
+    bad.write_text("plain text, not a pdf", encoding="utf-8")
+
+    res = svc.set_source_path("doc", str(bad))
+
+    assert res["ok"] is False
+    assert "PDF" in res["error"]
+    assert Path(svc.manifests.read("doc").source_path) == old
+
+    forced = svc.set_source_path("doc", str(bad), force=True)
+    assert forced["ok"] is True
+
+
+def test_set_source_path_does_not_resurrect_manifest_deleted_before_lock(svc, tmp_path, monkeypatch):
+    """잠금 획득 직전에 다른 프로세스가 문서를 삭제하면 매니페스트를 되살리지 않는다 (M-5 TOCTOU)."""
+    old = _pdf(tmp_path / "old.pdf", pages=3)
+    _seed(svc, "doc", str(old), pages_recorded=3)
+    new = _pdf(tmp_path / "new.pdf", pages=3)
+
+    real_reserve = svc._reserve_mutation
+
+    def delete_before_reserve(operation, job_id=None):
+        svc.manifests.delete("doc")
+        return real_reserve(operation, job_id)
+
+    monkeypatch.setattr(svc, "_reserve_mutation", delete_before_reserve)
+
+    res = svc.set_source_path("doc", str(new))
+
+    assert res["ok"] is False
+    assert svc.manifests.read("doc") is None

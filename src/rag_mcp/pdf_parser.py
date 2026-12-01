@@ -146,6 +146,21 @@ def _cleanup_stale_outputs(out_dir: Path, ext: str, keep: Optional[Path]) -> Non
             path.unlink(missing_ok=True)
 
 
+def validate_pdf_file(path: str | Path) -> Path:
+    """실존하는 일반 PDF 파일(%PDF- 시그니처 포함)인지 검증한다."""
+    pdf_path = Path(path)
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF 파일이 없습니다: {pdf_path}")
+    try:
+        with pdf_path.open("rb") as stream:
+            head = stream.read(1024)
+    except OSError as exc:
+        raise ValueError(f"PDF 파일을 읽을 수 없습니다: {pdf_path} ({exc})") from exc
+    if b"%PDF-" not in head:
+        raise ValueError(f"유효한 PDF 파일이 아닙니다(%PDF- 헤더 없음): {pdf_path}")
+    return pdf_path
+
+
 def parse_pdf(
     pdf_path: str | Path,
     document_id: str,
@@ -157,9 +172,7 @@ def parse_pdf(
 
     이미 `parsed/{document_id}/*.json`이 있으면 재변환 없이 로드(force=True면 재변환).
     """
-    pdf_path = Path(pdf_path)
-    if not pdf_path.exists():
-        raise FileNotFoundError(f"PDF 없음: {pdf_path}")
+    pdf_path = validate_pdf_file(pdf_path)
 
     out_dir = config.parsed_doc_dir(document_id)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -727,7 +727,7 @@ def test_collection_status_tool(svc):
 
 def test_ingest_pdf_forces_fresh_parse(svc, monkeypatch, tmp_path):
     pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     seen = []
 
     def fake_parse(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
@@ -740,7 +740,7 @@ def test_ingest_pdf_forces_fresh_parse(svc, monkeypatch, tmp_path):
 
 def test_ingest_pdf_records_ocr_info_in_manifest_meta(svc, monkeypatch, tmp_path):
     pdf = tmp_path / "ocr.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
 
     def fake_parse(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
         chunks = [Chunk(chunk_id="ocrdoc::c0", document_id="ocrdoc", text="OCR 본문", fiscal_year=2026)]
@@ -919,8 +919,10 @@ def test_server_main_runs_mcpserver_over_stdio(monkeypatch):
 
 
 def test_server_ingest_pdf_tool_returns_job(tmp_path, monkeypatch):
-    """server.ingest_pdf 도구는 (동기 색인이 아니라) 즉시 job을 반환해야 함."""
+    """server.ingest_pdf 도구는 (동기 색인이 아니라) 즉시 job을 반환하고 실제 Java CLI를 띄우지 않는다 (M-10)."""
     import asyncio
+    import threading
+    import time
 
     from rag_mcp import server
 
@@ -930,15 +932,26 @@ def test_server_ingest_pdf_tool_returns_job(tmp_path, monkeypatch):
         # service 싱글톤 초기화(테스트 격리)
         server._service = None
         pdf = tmp_path / "s.pdf"
-        pdf.write_text("dummy")
-        monkeypatch.setattr(
-            server.RagService, "ingest_pdf",
-            lambda self, path, **kw: {"ok": True, "document_id": "s", "num_chunks": 1, "status": "done"},
-        )
+        pdf.write_bytes(b"%PDF-1.7\n")
+        done = threading.Event()
+
+        def fake_ingest_unlocked(self, path, **kw):
+            done.set()
+            return {"ok": True, "document_id": "s", "num_chunks": 1, "status": "done"}
+
+        monkeypatch.setattr(server.RagService, "_ingest_pdf_unlocked", fake_ingest_unlocked)
         res = asyncio.run(server.ingest_pdf(str(pdf)))
         assert res["ok"] is True
         assert res["status"] == "running"
         assert res["job_id"]
+        assert done.wait(timeout=5), "백그라운드 색인 스레드가 종료되지 않음"
+        # 백그라운드 스레드가 job 상태를 finish하고 락을 놓을 때까지 대기
+        for _ in range(100):
+            st = server.service().ingest_status(res["job_id"])
+            if st["status"] != "running":
+                break
+            time.sleep(0.01)
+        assert st["status"] == "done"
     finally:
         server._service = None
         os.environ.pop("RAG_QDRANT_PATH", None)
@@ -1029,3 +1042,69 @@ def test_delete_document_removes_parsed_dir_and_evicts_service_caches(svc, tmp_p
     assert not parsed_dir.exists()
     assert not any(doc == "del_doc" for _, doc in svc._retrievers)
     assert not any(doc == "del_doc" for _, doc in svc._indexers)
+
+
+@pytest.mark.parametrize(
+    "bad_filters",
+    [
+        {"fiscal_year": None},
+        {"fiscal_year": 2026.5},
+        {"meta.": "예산과"},
+        {"meta.   ": "예산과"},
+    ],
+)
+def test_search_rejects_invalid_filter_types_and_empty_meta_key(svc, bad_filters):
+    """SearchFilters는 None·float·빈 meta. 키를 친절한 한국어 ValueError로 차단한다 (M-3)."""
+    _seed(svc)
+    with pytest.raises(ValueError, match="필터|허용"):
+        svc.search_documents("일반수용비", document_id="d1", filters=bad_filters)
+
+
+def test_submit_and_ingest_pdf_prevalidate_file_signature_and_document_id(svc, tmp_path):
+    """submit_ingest·ingest_pdf는 디렉터리·비-PDF·잘못된 document_id를 job 생성 전에 거부한다 (H-7)."""
+    folder = tmp_path / "a_dir"
+    folder.mkdir()
+    not_pdf = tmp_path / "notes.txt"
+    not_pdf.write_text("not a pdf", encoding="utf-8")
+    valid_pdf = tmp_path / "valid.pdf"
+    valid_pdf.write_bytes(b"%PDF-1.7\n")
+
+    for bad_path in (str(folder), str(not_pdf)):
+        r_sub = svc.submit_ingest(bad_path)
+        assert r_sub["ok"] is False and "job_id" not in r_sub
+        r_sync = svc.ingest_pdf(bad_path)
+        assert r_sync["ok"] is False
+
+    r_bad_id = svc.submit_ingest(str(valid_pdf), document_id="../escape")
+    assert r_bad_id["ok"] is False and "job_id" not in r_bad_id
+    assert "document_id" in r_bad_id["error"]
+    assert svc.jobs.running() == []
+
+    r_sync_bad_id = svc.ingest_pdf(str(valid_pdf), document_id="CON")
+    assert r_sync_bad_id["ok"] is False
+    assert "document_id" in r_sync_bad_id["error"]
+
+
+def test_get_chunk_rejects_bool_neighbors_and_unsafe_document_id(svc):
+    """get_chunk는 bool neighbors와 안전하지 않은 document_id를 ok=False로 반환한다 (M-5)."""
+    _seed(svc)
+    r_bool = svc.get_chunk("d1::c0", neighbors=True)
+    assert r_bool["ok"] is False
+    assert "neighbors" in r_bool["error"]
+
+    r_bad = svc.get_chunk("..::c0")
+    assert r_bad["ok"] is False
+    assert "document_id" in r_bad["error"]
+
+
+def test_nonexistent_document_does_not_accumulate_in_retriever_cache(svc):
+    """존재하지 않는 document_id 조회가 _retrievers 캐시에 누적되지 않는다 (M-5)."""
+    _seed(svc)
+    before_keys = set(svc._retrievers.keys())
+
+    with pytest.raises(ValueError, match="매니페스트와 문서별 컬렉션이 모두 없습니다"):
+        svc.search_documents("질의", document_id="no_such_doc_1")
+    r = svc.get_chunk("no_such_doc_2::c0")
+    assert r["ok"] is False
+
+    assert set(svc._retrievers.keys()) == before_keys

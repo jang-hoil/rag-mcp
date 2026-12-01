@@ -61,7 +61,7 @@ def test_ingest_names_are_consistent_in_files_db_and_results(
 ):
     config, calls = filename_pipeline
     path = tmp_path / "업무편람.v2 (1).pdf"
-    path.write_bytes(b"dummy PDF - parser is replaced by a fixture")
+    path.write_bytes(b"%PDF-1.7\ndummy PDF - parser is replaced by a fixture")
     service = RagService(config, backend=fake_backend)
     expected_id = custom_id or path.stem
     expected_name = custom_name or path.stem

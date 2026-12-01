@@ -60,7 +60,7 @@ def test_cell_text_golden(parsed):
 def test_force_parse_selects_json_changed_by_current_conversion(monkeypatch, tmp_path):
     cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
     pdf = tmp_path / "new.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     out = cfg.parsed_doc_dir("same")
     out.mkdir(parents=True)
     (out / "a-old.json").write_text('{"title":"old","kids":[]}', encoding="utf-8")
@@ -101,7 +101,7 @@ def test_force_parse_cleans_up_stale_json_and_md_from_previous_filename(monkeypa
 def test_force_parse_requires_json_from_current_conversion(monkeypatch, tmp_path):
     cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
     pdf = tmp_path / "new.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     out = cfg.parsed_doc_dir("same")
     out.mkdir(parents=True)
     (out / "old.json").write_text('{"title":"old","kids":[]}', encoding="utf-8")
@@ -110,3 +110,16 @@ def test_force_parse_requires_json_from_current_conversion(monkeypatch, tmp_path
 
     with pytest.raises(RuntimeError, match="현재 변환"):
         parse_pdf(pdf, "same", cfg, force=True)
+
+
+def test_parse_pdf_rejects_directory_and_non_pdf_file(tmp_path):
+    cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
+    folder = tmp_path / "not_a_file"
+    folder.mkdir()
+    with pytest.raises(FileNotFoundError):
+        parse_pdf(folder, "same", cfg)
+
+    txt = tmp_path / "plain.txt"
+    txt.write_text("hello world", encoding="utf-8")
+    with pytest.raises(ValueError, match="%PDF-"):
+        parse_pdf(txt, "same", cfg)
