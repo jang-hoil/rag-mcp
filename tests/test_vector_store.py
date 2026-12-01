@@ -303,3 +303,38 @@ def test_document_replacements_are_serialized(store, fake_backend, monkeypatch):
     assert not errors, errors
     assert second_entered.is_set()
     assert store.retrieve_chunk("doc1::c0").payload["text"] == "second replacement"
+
+
+def test_upsert_chunks_and_rollback_restore_split_into_batches(store, fake_backend, monkeypatch):
+    """대량 upsert와 replace_document 롤백 복원은 배치 단위로 분할 전송한다 (M-2)."""
+    from rag_mcp import vector_store as vs_mod
+
+    monkeypatch.setattr(vs_mod, "UPSERT_BATCH_SIZE", 2)
+    chunks = [_chunk(f"doc1::c{i}", f"항목 {i} 예산 100원", 2026) for i in range(5)]
+    vecs = fake_backend.embed_documents([c.text for c in chunks])
+
+    batch_sizes: list[int] = []
+    real_upsert = store.client.upsert
+
+    def spy_upsert(*, collection_name, points, **kwargs):
+        batch_sizes.append(len(points))
+        return real_upsert(collection_name=collection_name, points=points, **kwargs)
+
+    monkeypatch.setattr(store.client, "upsert", spy_upsert)
+    assert store.upsert_chunks(chunks, vecs) == 5
+    assert batch_sizes == [2, 2, 1]
+
+    # replace_document 롤백 시 old_points(5건) 복원도 배치 분할돼야 한다.
+    batch_sizes.clear()
+    new_chunks = [_chunk(f"doc1::n{i}", f"신규 {i}", 2026) for i in range(3)]
+    new_vecs = fake_backend.embed_documents([c.text for c in new_chunks])
+
+    def fail_delete_point_ids(point_ids):
+        raise RuntimeError("delete failed")
+
+    monkeypatch.setattr(store, "delete_point_ids", fail_delete_point_ids)
+    with pytest.raises(RuntimeError, match="delete failed|rollback failed"):
+        store.replace_document("doc1", new_chunks, new_vecs)
+
+    # 앞의 [2, 1]은 신규 upsert, 뒤의 [2, 2, 1]은 old_points 5건 롤백 복원 배치
+    assert batch_sizes == [2, 1, 2, 2, 1]

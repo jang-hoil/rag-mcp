@@ -31,15 +31,102 @@ HF_ID_BY_MODEL: dict[str, str] = {
 }
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_WINDOWS_FORBIDDEN_CHARS = set('/\\:<>"|?*')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
 def _env(key: str, default: str) -> str:
     val = os.environ.get(key, "").strip()
     return val if val else default
 
 
+def _parse_dotenv_value(raw: str) -> str:
+    raw = raw.strip()
+    if not raw:
+        return ""
+    quote = raw[0]
+    if quote == '"':
+        chars: list[str] = []
+        i = 1
+        while i < len(raw):
+            ch = raw[i]
+            if ch == "\\" and i + 1 < len(raw):
+                nxt = raw[i + 1]
+                escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+                chars.append(escapes.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                return "".join(chars)
+            chars.append(ch)
+            i += 1
+        return "".join(chars)
+    if quote == "'":
+        end = raw.find("'", 1)
+        return raw[1:end] if end != -1 else raw[1:]
+    # 따옴표 없는 값: 공백 뒤 `#`만 인라인 주석으로 제거한다(URL 프래그먼트·문자열 내부 `#` 보존).
+    return re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+
+
+def _default_dotenv_path() -> Path | None:
+    root = find_project_root()
+    return (root / ".env") if root is not None else None
+
+
+def load_dotenv(dotenv_path: Path | None = None) -> dict[str, str]:
+    """프로젝트 루트 `.env`를 읽어 아직 설정되지 않은 환경변수만 `os.environ`에 주입한다."""
+    path = dotenv_path if dotenv_path is not None else _default_dotenv_path()
+    if path is None or not path.is_file():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f".env 파일({path})을 UTF-8로 읽지 못했습니다. UTF-8로 저장해 주세요."
+        ) from exc
+    except OSError:
+        return {}
+
+    parsed: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_RE.match(key):
+            continue
+        value = _parse_dotenv_value(raw_val)
+        parsed[key] = value
+        os.environ.setdefault(key, value)
+    return parsed
+
+
 def validate_document_id(document_id: str) -> str:
-    if not isinstance(document_id, str) or not document_id or document_id in {".", ".."}:
+    if (
+        not isinstance(document_id, str)
+        or not document_id
+        or not document_id.strip()
+        or document_id in {".", ".."}
+    ):
         raise ValueError(f"안전하지 않은 document_id: {document_id!r}")
-    if any(ch in document_id for ch in "/\\:") or any(ord(ch) < 32 for ch in document_id):
+    if (
+        any(ch in _WINDOWS_FORBIDDEN_CHARS for ch in document_id)
+        or any(ord(ch) < 32 for ch in document_id)
+        or document_id[-1] in {".", " "}
+    ):
+        raise ValueError(f"안전하지 않은 document_id: {document_id!r}")
+    base_name = document_id.split(".", 1)[0].strip().upper()
+    if base_name in _WINDOWS_RESERVED_NAMES:
         raise ValueError(f"안전하지 않은 document_id: {document_id!r}")
     return document_id
 
@@ -179,10 +266,16 @@ class Config:
             raise ValueError("hybrid_dense_candidates는 1 이상 1000 이하여야 합니다")
         if not 1 <= self.hybrid_sparse_candidates <= 1000:
             raise ValueError("hybrid_sparse_candidates는 1 이상 1000 이하여야 합니다")
+        if not 72 <= self.render_dpi <= 600:
+            raise ValueError("render_dpi는 72 이상 600 이하여야 합니다")
         if not 72 <= self.page_image_dpi <= 300:
             raise ValueError("page_image_dpi는 72 이상 300 이하여야 합니다")
         if not 320 <= self.page_image_max_width <= 4096:
             raise ValueError("page_image_max_width는 320 이상 4096 이하여야 합니다")
+        if self.ocr_mode not in {"off", "auto", "force"}:
+            raise ValueError("ocr_mode는 off|auto|force여야 합니다")
+        if self.ocr_min_chars_per_page < 0:
+            raise ValueError("ocr_min_chars_per_page는 0 이상이어야 합니다")
         if self.bm25_k1 <= 0:
             raise ValueError("bm25_k1은 0보다 커야 합니다")
         if not 0 <= self.bm25_b <= 1:
@@ -261,6 +354,7 @@ class Config:
         model = embedding_model or self.embedding_model
         return DIMENSION_BY_MODEL[model]
 
-def load_config() -> Config:
+def load_config(dotenv_path: Path | None = None) -> Config:
+    load_dotenv(dotenv_path)
     return Config()
 

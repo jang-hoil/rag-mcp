@@ -15,9 +15,12 @@ from rag_mcp.tokenizer import tokenize
 
 @pytest.fixture(autouse=True)
 def isolate_qdrant_environment(monkeypatch):
-    """테스트가 사용자 계정의 운영 server 설정을 상속하지 않게 한다."""
+    """테스트가 사용자 계정의 운영 server 설정이나 프로젝트 루트 `.env`를 상속하지 않게 한다."""
+    from rag_mcp import config as config_mod
+
     monkeypatch.delenv("RAG_QDRANT_MODE", raising=False)
     monkeypatch.delenv("RAG_QDRANT_URL", raising=False)
+    monkeypatch.setattr(config_mod, "_default_dotenv_path", lambda: None)
 
 
 class FakeEmbeddingBackend(EmbeddingBackend):

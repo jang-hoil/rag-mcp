@@ -38,7 +38,8 @@ def _tesseract_ok(command: list[str]) -> CommandResult:
     return CommandResult(returncode=0, stdout="eng\nkor\n", stderr="")
 
 
-def test_doctor_reports_both_engines_and_rapidocr_models(tmp_path):
+def test_doctor_reports_both_engines_and_rapidocr_models(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAG_HF_OFFLINE", raising=False)
     cfg = Config(data_dir=tmp_path, ocr_mode="auto", ocr_engine="rapidocr")
 
     report = check_ocr_environment(
@@ -49,7 +50,8 @@ def test_doctor_reports_both_engines_and_rapidocr_models(tmp_path):
     )
 
     assert report["ocr_engine"] == "rapidocr"
-    assert report["selected_engine"] == "rapidocr"
+    # 오프라인 기본값에서 RapidOCR 모델이 없으면 실제 런타임은 tesseract로 대체된다.
+    assert report["selected_engine"] == "tesseract"
     assert report["engines"]["tesseract"]["ok"] is True
     rapid = report["engines"]["rapidocr"]
     assert rapid["ok"] is False  # 모델 파일이 아직 없음
@@ -67,9 +69,26 @@ def test_doctor_reports_both_engines_and_rapidocr_models(tmp_path):
         run_command=_tesseract_ok,
         module_available=lambda name: True,
     )
+    assert report["selected_engine"] == "rapidocr"
     assert report["engines"]["rapidocr"]["ok"] is True
     assert report["engines"]["tesseract"]["ok"] is False
     assert report["ok"] is True  # 고른 엔진(rapidocr)만 준비되면 된다
+
+
+def test_doctor_selected_engine_none_when_offline_models_missing_and_tesseract_lacks_kor(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAG_HF_OFFLINE", raising=False)
+    cfg = Config(data_dir=tmp_path, ocr_mode="auto", ocr_engine="rapidocr", ocr_lang="kor+eng")
+
+    report = check_ocr_environment(
+        cfg,
+        find_executable=lambda name: "C:/Tesseract/tesseract.exe",
+        run_command=lambda cmd: CommandResult(returncode=0, stdout="eng\n", stderr=""),
+        module_available=lambda name: True,
+    )
+
+    assert report["engines"]["tesseract"]["ok"] is False
+    assert report["selected_engine"] is None
+    assert report["ok"] is False
 
 
 def test_doctor_reports_fallback_when_selected_engine_missing(tmp_path):

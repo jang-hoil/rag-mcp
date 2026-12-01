@@ -107,3 +107,98 @@ def test_new_config_fields_do_not_shift_positional_order():
     names = [f.name for f in fields(Config)]
     assert names[-3:] == ["embedding_device", "hybrid_dense_candidates", "hybrid_sparse_candidates"]
     assert names.index("render_dpi") < names.index("embedding_device")
+
+
+def _clear_and_track_env(monkeypatch, keys):
+    """원래 없던 키도 teardown에서 반드시 원복되도록 monkeypatch에 기록한 뒤 지운다."""
+    for key in keys:
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_load_dotenv_parses_quotes_comments_equals_and_preserves_existing_env(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\ufeff# 상단 주석\n"
+        "\n"
+        "RAG_OCR_ENGINE=tesseract # 인라인 주석\n"
+        'RAG_QDRANT_URL="http://127.0.0.1:6333?token=a=b&c=1" # 주석\n'
+        "RAG_OCR_LANG='kor+eng'\n"
+        "export RAG_HF_OFFLINE=0\n"
+        "RAG_CROSS_RERANKER_MODEL=foo#bar\n"
+        "INVALID_LINE_WITHOUT_EQUALS\n"
+        "RAG_RERANKER=lexical\n",
+        encoding="utf-8",
+    )
+    keys = (
+        "RAG_OCR_ENGINE",
+        "RAG_QDRANT_URL",
+        "RAG_OCR_LANG",
+        "RAG_HF_OFFLINE",
+        "RAG_CROSS_RERANKER_MODEL",
+        "RAG_RERANKER",
+    )
+    _clear_and_track_env(monkeypatch, keys)
+    monkeypatch.setenv("RAG_RERANKER", "cross")  # 이미 설정된 프로세스 환경변수가 우선
+
+    loaded = config_mod.load_dotenv(env_file)
+
+    assert loaded["RAG_OCR_ENGINE"] == "tesseract"
+    assert loaded["RAG_QDRANT_URL"] == "http://127.0.0.1:6333?token=a=b&c=1"
+    assert loaded["RAG_OCR_LANG"] == "kor+eng"
+    assert loaded["RAG_HF_OFFLINE"] == "0"
+    assert loaded["RAG_CROSS_RERANKER_MODEL"] == "foo#bar"
+    assert config_mod.os.environ["RAG_RERANKER"] == "cross"
+    assert config_mod.os.environ["RAG_OCR_ENGINE"] == "tesseract"
+
+
+def test_load_config_reads_project_root_dotenv(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "RAG_OCR_ENGINE=tesseract\nRAG_QDRANT_MODE=server\nRAG_QDRANT_URL=http://127.0.0.1:6333\n",
+        encoding="utf-8",
+    )
+    _clear_and_track_env(monkeypatch, ("RAG_OCR_ENGINE", "RAG_QDRANT_MODE", "RAG_QDRANT_URL"))
+    monkeypatch.setattr(config_mod, "_default_dotenv_path", lambda: tmp_path / ".env")
+
+    cfg = config_mod.load_config()
+
+    assert cfg.ocr_engine == "tesseract"
+    assert cfg.qdrant_mode == "server"
+    assert cfg.qdrant_url == "http://127.0.0.1:6333"
+
+
+def test_dotenv_test_helper_does_not_leak_env_vars_after_teardown(tmp_path):
+    """이전 `.env` 테스트가 주입한 키가 teardown 후 프로세스 환경에 남지 않아야 한다 (S-1)."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "RAG_OCR_ENGINE=tesseract\n"
+        "RAG_HF_OFFLINE=0\n"
+        "RAG_OCR_LANG=kor+eng\n"
+        "RAG_CROSS_RERANKER_MODEL=foo#bar\n",
+        encoding="utf-8",
+    )
+    keys = ("RAG_OCR_ENGINE", "RAG_HF_OFFLINE", "RAG_OCR_LANG", "RAG_CROSS_RERANKER_MODEL")
+    before = {k: config_mod.os.environ.get(k) for k in keys}
+
+    with pytest.MonkeyPatch.context() as mp:
+        _clear_and_track_env(mp, keys)
+        config_mod.load_dotenv(env_file)
+        assert config_mod.os.environ["RAG_OCR_ENGINE"] == "tesseract"
+        assert config_mod.os.environ["RAG_HF_OFFLINE"] == "0"
+
+    after = {k: config_mod.os.environ.get(k) for k in keys}
+    assert after == before
+
+
+def test_load_dotenv_rejects_non_utf8_with_path_hint(tmp_path):
+    """ANSI(CP949) 등 비 UTF-8 `.env`는 파일 경로와 UTF-8 저장 안내가 담긴 ValueError를 낸다 (R-1)."""
+    env_file = tmp_path / ".env"
+    env_file.write_bytes("# 한글 주석\nRAG_OCR_ENGINE=tesseract\n".encode("cp949"))
+
+    with pytest.raises(ValueError) as exc_info:
+        config_mod.load_dotenv(env_file)
+
+    msg = str(exc_info.value)
+    assert str(env_file) in msg
+    assert "UTF-8" in msg

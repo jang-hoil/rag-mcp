@@ -29,8 +29,19 @@ def is_mashed_table(table: dict[str, Any]) -> bool:
     return False
 
 
+def table_pages(table: dict[str, Any]) -> list[int]:
+    """표 블록이 걸친 페이지 번호를 정렬된 고유 목록으로 반환한다."""
+    raw = table.get("pages")
+    if isinstance(raw, list) and raw:
+        pages = sorted({int(p) for p in raw if p is not None})
+        if pages:
+            return pages
+    page = block_page(table)
+    return [page] if page is not None else []
+
+
 def table_grid_text(table: dict[str, Any]) -> str:
-    """row/column span을 반영해 표를 TSV 형태 문자열로 재구성."""
+    """row/column span을 반영(병합된 하위 행·열에 상위 셀 텍스트를 채움)해 표를 TSV 형태 문자열로 재구성."""
     nrows = int(table.get("number of rows") or 0)
     ncols = int(table.get("number of columns") or 0)
     if nrows <= 0 or ncols <= 0:
@@ -41,8 +52,16 @@ def table_grid_text(table: dict[str, Any]) -> str:
         for cell in row.get("cells", []) or []:
             r = int(cell.get("row number", 1)) - 1
             c = int(cell.get("column number", 1)) - 1
-            if 0 <= r < nrows and 0 <= c < ncols:
-                grid[r][c] = cell_text(cell)
+            if not (0 <= r < nrows and 0 <= c < ncols):
+                continue
+            text = cell_text(cell)
+            rspan = max(1, int(cell.get("row span") or 1))
+            cspan = max(1, int(cell.get("column span") or 1))
+            grid[r][c] = text
+            for rr in range(r, min(nrows, r + rspan)):
+                for cc in range(c, min(ncols, c + cspan)):
+                    if (rr != r or cc != c) and not grid[rr][cc]:
+                        grid[rr][cc] = text
     return "\n".join("\t".join(row) for row in grid)
 
 
@@ -61,17 +80,21 @@ def _merge_tables(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
                 cell = {**cell, "row number": int(cell["row number"]) + na}
             cells.append(cell)
         rows_b.append({**row, "cells": cells})
-    return {
+    merged_pages = sorted({*table_pages(a), *table_pages(b)})
+    merged: dict[str, Any] = {
         "type": "table",
         "page number": a.get("page number"),
         "number of rows": na + int(b.get("number of rows") or len(rows_b)),
         "number of columns": a.get("number of columns"),
         "rows": rows_a + rows_b,
     }
+    if merged_pages:
+        merged["pages"] = merged_pages
+    return merged
 
 
 def merge_cross_page_tables(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """인접 table 블록 중 다음 페이지·동일 열 수면 병합."""
+    """인접 table 블록 중 다음 페이지·동일 열 수면 3쪽 이상 연속 표까지 끝까지 병합."""
     out: list[dict[str, Any]] = []
     i = 0
     while i < len(blocks):
@@ -80,14 +103,21 @@ def merge_cross_page_tables(blocks: list[dict[str, Any]]) -> list[dict[str, Any]
             out.append(cur)
             i += 1
             continue
+        last_page = block_page(cur)
         while i + 1 < len(blocks):
             nxt = blocks[i + 1]
             if nxt.get("type") != "table":
                 break
-            pa, pb = block_page(cur), block_page(nxt)
+            pb = block_page(nxt)
             ca, cb = cur.get("number of columns"), nxt.get("number of columns")
-            if pa is not None and pb == pa + 1 and ca == cb:
+            if (
+                last_page is not None
+                and pb == last_page + 1
+                and ca is not None
+                and ca == cb
+            ):
                 cur = _merge_tables(cur, nxt)
+                last_page = pb
                 i += 1
             else:
                 break

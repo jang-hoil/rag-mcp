@@ -179,6 +179,7 @@ def test_read_during_pdf_replacement_cannot_recreate_image_from_old_manifest(
 def test_cached_image_remains_readable_while_another_instance_indexes(cache_pipeline):
     config, source, _ = cache_pipeline
     owner, reader = RagService(config), RagService(config)
+    owner.manifests.update("manual", source_path=str(source), status="done")
     cached = Path(render_pages(source, "manual", config, {1})[1])
     token, _ = owner._reserve_mutation("ingest_pdf")
     assert token is not None
@@ -195,6 +196,7 @@ def test_cache_disappearing_before_read_retries_without_raw_file_error(cache_pip
 
     config, source, _ = cache_pipeline
     owner, reader = RagService(config), RagService(config)
+    owner.manifests.update("manual", source_path=str(source), status="done")
     render_pages(source, "manual", config, {1})
     token, _ = owner._reserve_mutation("ingest_pdf")
     assert token is not None

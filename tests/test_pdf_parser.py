@@ -60,7 +60,7 @@ def test_cell_text_golden(parsed):
 def test_force_parse_selects_json_changed_by_current_conversion(monkeypatch, tmp_path):
     cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
     pdf = tmp_path / "new.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     out = cfg.parsed_doc_dir("same")
     out.mkdir(parents=True)
     (out / "a-old.json").write_text('{"title":"old","kids":[]}', encoding="utf-8")
@@ -73,12 +73,35 @@ def test_force_parse_selects_json_changed_by_current_conversion(monkeypatch, tmp
     parsed = parse_pdf(pdf, "same", cfg, force=True)
     assert parsed.title == "new"
     assert parsed.json_path.name == "z-new.json"
+    assert not (out / "a-old.json").exists()
+
+
+def test_force_parse_cleans_up_stale_json_and_md_from_previous_filename(monkeypatch, tmp_path):
+    cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
+    pdf = tmp_path / "v2.pdf"
+    pdf.write_bytes(b"%PDF-1.7\n")
+    out = cfg.parsed_doc_dir("same")
+    out.mkdir(parents=True)
+    (out / "v1.json").write_text('{"title":"v1","kids":[]}', encoding="utf-8")
+    (out / "v1.md").write_text("# v1", encoding="utf-8")
+
+    def fake_convert(**kwargs):
+        (Path(kwargs["output_dir"]) / "v2.json").write_text('{"title":"v2","kids":[]}', encoding="utf-8")
+        (Path(kwargs["output_dir"]) / "v2.md").write_text("# v2", encoding="utf-8")
+
+    monkeypatch.setattr("opendataloader_pdf.convert", fake_convert)
+    parsed = parse_pdf(pdf, "same", cfg, force=True)
+
+    assert parsed.json_path.name == "v2.json"
+    assert parsed.md_path is not None and parsed.md_path.name == "v2.md"
+    assert sorted(p.name for p in out.glob("*.json")) == ["v2.json"]
+    assert sorted(p.name for p in out.glob("*.md")) == ["v2.md"]
 
 
 def test_force_parse_requires_json_from_current_conversion(monkeypatch, tmp_path):
     cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
     pdf = tmp_path / "new.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     out = cfg.parsed_doc_dir("same")
     out.mkdir(parents=True)
     (out / "old.json").write_text('{"title":"old","kids":[]}', encoding="utf-8")
@@ -87,3 +110,16 @@ def test_force_parse_requires_json_from_current_conversion(monkeypatch, tmp_path
 
     with pytest.raises(RuntimeError, match="현재 변환"):
         parse_pdf(pdf, "same", cfg, force=True)
+
+
+def test_parse_pdf_rejects_directory_and_non_pdf_file(tmp_path):
+    cfg = Config(data_dir=tmp_path / "data", ocr_mode="off")
+    folder = tmp_path / "not_a_file"
+    folder.mkdir()
+    with pytest.raises(FileNotFoundError):
+        parse_pdf(folder, "same", cfg)
+
+    txt = tmp_path / "plain.txt"
+    txt.write_text("hello world", encoding="utf-8")
+    with pytest.raises(ValueError, match="%PDF-"):
+        parse_pdf(txt, "same", cfg)

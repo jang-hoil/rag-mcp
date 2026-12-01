@@ -134,7 +134,7 @@ def test_background_ingest_holds_shared_lock_until_finish(tmp_path, monkeypatch,
     owner = RagService(config_for(tmp_path))
     other = RagService(config_for(tmp_path))
     pdf = tmp_path / "guide.pdf"
-    pdf.write_bytes(b"dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
     started, release = threading.Event(), threading.Event()
 
     def ingest(path, **kwargs):
@@ -168,7 +168,7 @@ def test_background_ingest_holds_shared_lock_until_finish(tmp_path, monkeypatch,
 def test_sync_exception_releases_shared_reservation(tmp_path, monkeypatch):
     owner = RagService(config_for(tmp_path))
     pdf = tmp_path / "guide.pdf"
-    pdf.write_bytes(b"dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
 
     def fail(*args, **kwargs):
         raise RuntimeError("expected failure")
@@ -232,7 +232,7 @@ def test_failed_final_chunk_rename_cleans_only_own_stage(tmp_path, fake_backend,
 def test_thread_start_failure_releases_shared_reservation(tmp_path, monkeypatch):
     owner = RagService(config_for(tmp_path))
     pdf = tmp_path / "guide.pdf"
-    pdf.write_bytes(b"dummy")
+    pdf.write_bytes(b"%PDF-1.7\n")
 
     def fail_start(self):
         raise RuntimeError("cannot start worker")
@@ -296,8 +296,8 @@ def test_overlapping_ingests_preserve_db_chunks_and_manifest(tmp_path, fake_back
     owner.ingest_chunks("guide", [Chunk(chunk_id="guide::c0", document_id="guide", text="initial")])
     started, release = threading.Event(), threading.Event()
     first, second = tmp_path / "first.pdf", tmp_path / "second.pdf"
-    first.write_bytes(b"dummy")
-    second.write_bytes(b"dummy")
+    first.write_bytes(b"%PDF-1.7\n")
+    second.write_bytes(b"%PDF-1.7\n")
     parsed_paths = []
 
     def parse(path, document_id, *args, **kwargs):

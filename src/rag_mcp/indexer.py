@@ -6,8 +6,9 @@ reindex(reparse=False): 기존 chunks.jsonl 재사용 → 재임베딩·재upser
 """
 from __future__ import annotations
 
-import os
 import math
+import os
+import shutil
 import uuid
 import warnings
 from collections.abc import Mapping
@@ -128,8 +129,8 @@ class Indexer:
             bm25_b=effective_b,
             parsed_dir=str(self.config.parsed_doc_dir(document_id)),
         )
-        if metadata_payload:
-            manifest_fields["meta"] = metadata_payload  # reparse 시 복원용으로 manifest에 보존
+        if metadata is not None:
+            manifest_fields["meta"] = metadata_payload or {}  # 빈 dict({})도 명시 교체(옛 meta.ocr 제거)
         staged_chunks = self._stage_chunks(document_id, chunks)
 
         # 실패 안전: 임베딩을 먼저 수행(여기서 실패해도 기존 색인은 보존).
@@ -246,10 +247,11 @@ class Indexer:
             if meta.get("ocr"):
                 metadata["ocr"] = meta["ocr"]
             # 되살린 경로를 매니페스트에 굳혀 다음부터 변환 없이 바로 열리게 한다.
+            # metadata가 빈 dict여도 그대로 전달해 이전 meta.ocr 잔존을 제거한다.
             self.index_chunks(
                 document_id, chunks, doc_name=meta.get("doc_name", m.doc_name),
                 fiscal_year=meta.get("fiscal_year", m.fiscal_year),
-                source_path=str(source), metadata=(metadata or None),
+                source_path=str(source), metadata=metadata,
                 bm25_k1=bm25_k1, bm25_b=bm25_b,
             )
             return {"ok": True, "document_id": document_id, "num_chunks": len(chunks), "reparse": True}
@@ -267,4 +269,7 @@ class Indexer:
     def delete_document(self, document_id: str) -> dict:
         self.store.delete_document(document_id)
         self.manifests.delete(document_id)
+        parsed_dir = self.config.parsed_doc_dir(document_id)
+        if parsed_dir.resolve().is_relative_to(self.config.parsed_dir.resolve()) and parsed_dir.exists():
+            shutil.rmtree(parsed_dir)
         return {"ok": True, "document_id": document_id}

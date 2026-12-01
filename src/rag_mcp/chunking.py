@@ -19,6 +19,7 @@ from .table_chunking import (
     is_mashed_table,
     merge_cross_page_tables,
     table_grid_text,
+    table_pages,
 )
 
 BODY_MAX = 800
@@ -46,18 +47,35 @@ def _heading_level(block: dict[str, Any]) -> int:
         return 99
 
 
+def _collect_nested_text(node: Any, parts: list[str]) -> None:
+    if isinstance(node, dict):
+        if node.get("type") == "table":
+            table_text = table_grid_text(node).strip()
+            if table_text:
+                parts.append(table_text)
+            return
+        content = node.get("content")
+        if content:
+            cleaned = normalize_text(str(content)).strip()
+            if cleaned:
+                parts.append(cleaned)
+        for key in ("list items", "kids"):
+            children = node.get(key)
+            if isinstance(children, list):
+                for child in children:
+                    _collect_nested_text(child, parts)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_nested_text(item, parts)
+
+
 def block_plain_text(block: dict[str, Any]) -> str:
-    """paragraph / heading / caption / list 블록에서 검색용 평문 추출."""
+    """paragraph / heading / caption / list 블록에서 검색용 평문 추출(중첩 list·kids 재귀 수집)."""
     btype = block.get("type")
     if btype == "list":
-        items = block.get("list items") or block.get("kids") or []
-        parts = []
-        for item in items:
-            if isinstance(item, dict):
-                c = item.get("content")
-                if c:
-                    parts.append(normalize_text(str(c)).strip())
-        return "\n".join(p for p in parts if p)
+        parts: list[str] = []
+        _collect_nested_text(block, parts)
+        return "\n".join(parts)
     content = block.get("content")
     return normalize_text(str(content)).strip() if content else ""
 
@@ -255,6 +273,11 @@ def build_chunks(
             if not text.strip():
                 continue
             mashed = is_mashed_table(block)
+            pages = table_pages(block)
+            table_meta: dict[str, Any] = {}
+            if len(pages) > 1:
+                table_meta["pages"] = pages
+                table_meta["page_end"] = pages[-1]
             chunks.append(
                 Chunk(
                     chunk_id=f"{parsed.document_id}::c{chunk_index}",
@@ -269,6 +292,7 @@ def build_chunks(
                     fiscal_year=fiscal_year,
                     doc_name=doc_name,
                     source_path=source_path,
+                    meta=table_meta,
                 )
             )
             chunk_index += 1

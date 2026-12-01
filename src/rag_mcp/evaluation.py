@@ -73,9 +73,14 @@ def result_is_hit(result: dict, case: EvalCase) -> bool:
     return False
 
 
+def _content_results(results: list[dict]) -> list[dict]:
+    """검색 결과 목록에서 진단 항목({"diagnostic": ...})을 제외한다."""
+    return [r for r in results if isinstance(r, dict) and "diagnostic" not in r]
+
+
 def first_hit_rank(results: list[dict], case: EvalCase) -> Optional[int]:
     """hit인 첫 결과의 1-based 순위. 없으면 None."""
-    for rank, r in enumerate(results, start=1):
+    for rank, r in enumerate(_content_results(results), start=1):
         if result_is_hit(r, case):
             return rank
     return None
@@ -89,7 +94,7 @@ def numeric_surfaced(results: list[dict], case: EvalCase) -> Optional[bool]:
     """
     if case.type not in ("amount", "code") or not case.expect_substrings:
         return None
-    blob = "\n".join((r.get("text") or "") for r in results)
+    blob = "\n".join((r.get("text") or "") for r in _content_results(results))
     if case.match == "any":
         return any(s in blob for s in case.expect_substrings)
     return all(s in blob for s in case.expect_substrings)
@@ -108,7 +113,7 @@ def evaluate(
     ks = tuple(k for k in ks if k <= fetch_k)
     per_case = []
     for c in cases:
-        results = search_fn(c.query, fetch_k, c.fiscal_year) or []
+        results = _content_results(search_fn(c.query, fetch_k, c.fiscal_year) or [])
         rank = first_hit_rank(results, c)
         hit_src = (results[rank - 1].get("source") or {}) if rank else {}
         per_case.append({

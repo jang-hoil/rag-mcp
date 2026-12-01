@@ -727,7 +727,7 @@ def test_collection_status_tool(svc):
 
 def test_ingest_pdf_forces_fresh_parse(svc, monkeypatch, tmp_path):
     pdf = tmp_path / "doc.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
     seen = []
 
     def fake_parse(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
@@ -740,7 +740,7 @@ def test_ingest_pdf_forces_fresh_parse(svc, monkeypatch, tmp_path):
 
 def test_ingest_pdf_records_ocr_info_in_manifest_meta(svc, monkeypatch, tmp_path):
     pdf = tmp_path / "ocr.pdf"
-    pdf.write_bytes(b"%PDF")
+    pdf.write_bytes(b"%PDF-1.7\n")
 
     def fake_parse(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
         chunks = [Chunk(chunk_id="ocrdoc::c0", document_id="ocrdoc", text="OCR 본문", fiscal_year=2026)]
@@ -919,8 +919,10 @@ def test_server_main_runs_mcpserver_over_stdio(monkeypatch):
 
 
 def test_server_ingest_pdf_tool_returns_job(tmp_path, monkeypatch):
-    """server.ingest_pdf 도구는 (동기 색인이 아니라) 즉시 job을 반환해야 함."""
+    """server.ingest_pdf 도구는 (동기 색인이 아니라) 즉시 job을 반환하고 실제 Java CLI를 띄우지 않는다 (M-10)."""
     import asyncio
+    import threading
+    import time
 
     from rag_mcp import server
 
@@ -930,15 +932,26 @@ def test_server_ingest_pdf_tool_returns_job(tmp_path, monkeypatch):
         # service 싱글톤 초기화(테스트 격리)
         server._service = None
         pdf = tmp_path / "s.pdf"
-        pdf.write_text("dummy")
-        monkeypatch.setattr(
-            server.RagService, "ingest_pdf",
-            lambda self, path, **kw: {"ok": True, "document_id": "s", "num_chunks": 1, "status": "done"},
-        )
+        pdf.write_bytes(b"%PDF-1.7\n")
+        done = threading.Event()
+
+        def fake_ingest_unlocked(self, path, **kw):
+            done.set()
+            return {"ok": True, "document_id": "s", "num_chunks": 1, "status": "done"}
+
+        monkeypatch.setattr(server.RagService, "_ingest_pdf_unlocked", fake_ingest_unlocked)
         res = asyncio.run(server.ingest_pdf(str(pdf)))
         assert res["ok"] is True
         assert res["status"] == "running"
         assert res["job_id"]
+        assert done.wait(timeout=5), "백그라운드 색인 스레드가 종료되지 않음"
+        # 백그라운드 스레드가 job 상태를 finish하고 락을 놓을 때까지 대기
+        for _ in range(100):
+            st = server.service().ingest_status(res["job_id"])
+            if st["status"] != "running":
+                break
+            time.sleep(0.01)
+        assert st["status"] == "done"
     finally:
         server._service = None
         os.environ.pop("RAG_QDRANT_PATH", None)
@@ -972,3 +985,126 @@ def test_reindex_reparse_refreshes_ocr_meta(svc, monkeypatch, tmp_path):
     monkeypatch.setattr("rag_mcp.pipeline.parse_and_chunk", fake_parse_no_ocr)
     assert svc.reindex_document("o1", reparse=True)["ok"] is True
     assert "ocr" not in svc.manifests.read("o1").meta, "OCR 없는 재파싱인데 옛 meta.ocr가 남음"
+
+
+def test_reindex_reparse_clears_ocr_meta_even_without_user_metadata(svc, monkeypatch, tmp_path):
+    """사용자 추가 메타가 없는 문서에서도 OCR 없이 재파싱하면 옛 meta.ocr가 제거된다 (H-2)."""
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.7\n")
+    svc.ingest_chunks(
+        "o_only_ocr",
+        [Chunk(chunk_id="o_only_ocr::c0", document_id="o_only_ocr", text="옛 본문", fiscal_year=2026)],
+        source_path=str(pdf),
+        metadata={"ocr": {"ocr_backend": "TesseractOcrBackend"}},
+    )
+    assert "ocr" in svc.manifests.read("o_only_ocr").meta
+
+    def fake_parse_no_ocr(path, doc_id, config, *, fiscal_year=None, doc_name=None, force=False):
+        return (
+            [Chunk(chunk_id=f"{doc_id}::c0", document_id=doc_id, text="새 본문", fiscal_year=fiscal_year)],
+            {"doc_name": doc_name, "fiscal_year": fiscal_year},
+        )
+
+    monkeypatch.setattr("rag_mcp.pipeline.parse_and_chunk", fake_parse_no_ocr)
+    assert svc.reindex_document("o_only_ocr", reparse=True)["ok"] is True
+    assert svc.manifests.read("o_only_ocr").meta == {}
+
+    # ingest_pdf 덮어쓰기 시에도 메타·OCR 없이 재색인하면 옛 meta가 제거된다.
+    svc.ingest_chunks(
+        "o_only_ocr",
+        [Chunk(chunk_id="o_only_ocr::c0", document_id="o_only_ocr", text="옛 본문", fiscal_year=2026)],
+        source_path=str(pdf),
+        metadata={"ocr": {"ocr_backend": "RapidOcrBackend"}},
+    )
+    assert svc.ingest_pdf(str(pdf), document_id="o_only_ocr")["ok"] is True
+    assert svc.manifests.read("o_only_ocr").meta == {}
+
+
+def test_delete_document_removes_parsed_dir_and_evicts_service_caches(svc, tmp_path):
+    """delete_document는 parsed/{id}/ 폴더와 서비스 캐시까지 정리한다 (H-5)."""
+    svc.ingest_chunks(
+        "del_doc",
+        [Chunk(chunk_id="del_doc::c0", document_id="del_doc", text="삭제 대상 본문", fiscal_year=2026)],
+    )
+    parsed_dir = svc.config.parsed_doc_dir("del_doc")
+    pages_dir = svc.config.pages_dir("del_doc")
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    (parsed_dir / "del_doc.json").write_text("{}", encoding="utf-8")
+    (pages_dir / "p1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    # 검색을 한 번 실행해 _retrievers 캐시에도 적재
+    assert svc.search_documents("삭제 대상", document_id="del_doc")
+    assert any(doc == "del_doc" for _, doc in svc._retrievers)
+    assert any(doc == "del_doc" for _, doc in svc._indexers)
+
+    res = svc.delete_document("del_doc", confirm=True)
+
+    assert res["ok"] is True
+    assert not parsed_dir.exists()
+    assert not any(doc == "del_doc" for _, doc in svc._retrievers)
+    assert not any(doc == "del_doc" for _, doc in svc._indexers)
+
+
+@pytest.mark.parametrize(
+    "bad_filters",
+    [
+        {"fiscal_year": None},
+        {"fiscal_year": 2026.5},
+        {"meta.": "예산과"},
+        {"meta.   ": "예산과"},
+    ],
+)
+def test_search_rejects_invalid_filter_types_and_empty_meta_key(svc, bad_filters):
+    """SearchFilters는 None·float·빈 meta. 키를 친절한 한국어 ValueError로 차단한다 (M-3)."""
+    _seed(svc)
+    with pytest.raises(ValueError, match="필터|허용"):
+        svc.search_documents("일반수용비", document_id="d1", filters=bad_filters)
+
+
+def test_submit_and_ingest_pdf_prevalidate_file_signature_and_document_id(svc, tmp_path):
+    """submit_ingest·ingest_pdf는 디렉터리·비-PDF·잘못된 document_id를 job 생성 전에 거부한다 (H-7)."""
+    folder = tmp_path / "a_dir"
+    folder.mkdir()
+    not_pdf = tmp_path / "notes.txt"
+    not_pdf.write_text("not a pdf", encoding="utf-8")
+    valid_pdf = tmp_path / "valid.pdf"
+    valid_pdf.write_bytes(b"%PDF-1.7\n")
+
+    for bad_path in (str(folder), str(not_pdf)):
+        r_sub = svc.submit_ingest(bad_path)
+        assert r_sub["ok"] is False and "job_id" not in r_sub
+        r_sync = svc.ingest_pdf(bad_path)
+        assert r_sync["ok"] is False
+
+    r_bad_id = svc.submit_ingest(str(valid_pdf), document_id="../escape")
+    assert r_bad_id["ok"] is False and "job_id" not in r_bad_id
+    assert "document_id" in r_bad_id["error"]
+    assert svc.jobs.running() == []
+
+    r_sync_bad_id = svc.ingest_pdf(str(valid_pdf), document_id="CON")
+    assert r_sync_bad_id["ok"] is False
+    assert "document_id" in r_sync_bad_id["error"]
+
+
+def test_get_chunk_rejects_bool_neighbors_and_unsafe_document_id(svc):
+    """get_chunk는 bool neighbors와 안전하지 않은 document_id를 ok=False로 반환한다 (M-5)."""
+    _seed(svc)
+    r_bool = svc.get_chunk("d1::c0", neighbors=True)
+    assert r_bool["ok"] is False
+    assert "neighbors" in r_bool["error"]
+
+    r_bad = svc.get_chunk("..::c0")
+    assert r_bad["ok"] is False
+    assert "document_id" in r_bad["error"]
+
+
+def test_nonexistent_document_does_not_accumulate_in_retriever_cache(svc):
+    """존재하지 않는 document_id 조회가 _retrievers 캐시에 누적되지 않는다 (M-5)."""
+    _seed(svc)
+    before_keys = set(svc._retrievers.keys())
+
+    with pytest.raises(ValueError, match="매니페스트와 문서별 컬렉션이 모두 없습니다"):
+        svc.search_documents("질의", document_id="no_such_doc_1")
+    r = svc.get_chunk("no_such_doc_2::c0")
+    assert r["ok"] is False
+
+    assert set(svc._retrievers.keys()) == before_keys

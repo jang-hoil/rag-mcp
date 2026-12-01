@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -100,12 +101,26 @@ def check_ocr_environment(
 
     rapidocr = _check_rapidocr(config, module_available)
     engines = {"tesseract": {"ok": not issues, "issues": list(issues)}, "rapidocr": rapidocr}
-    installed = {
-        "tesseract": pytesseract_found and pillow_found and tesseract_path is not None,
-        "rapidocr": all(rapidocr["python_packages"].values()),
+    offline = os.environ.get("RAG_HF_OFFLINE", "1").strip() != "0"
+    rapidocr_packages_ok = all(rapidocr["python_packages"].values())
+    # 실제 런타임 대체 결과 반영: 오프라인 기본값에서 RapidOCR 모델이 없으면 tesseract로 대체된다.
+    runnable = {
+        "tesseract": engines["tesseract"]["ok"],
+        "rapidocr": rapidocr["ok"] or (rapidocr_packages_ok and not offline),
     }
-    selected, warning = select_ocr_engine(config, available=installed.__getitem__)
+    selected, warning = select_ocr_engine(config, available=runnable.__getitem__)
     configured = config.ocr_engine.strip().lower()
+    if (
+        warning
+        and configured == "rapidocr"
+        and rapidocr_packages_ok
+        and rapidocr["missing_models"]
+        and offline
+    ):
+        if selected:
+            warning = f"rapidocr 모델 미준비(오프라인) → {selected}로 대체"
+        else:
+            warning = "rapidocr 모델 미준비(오프라인) 및 대체 OCR 엔진 미준비 — page_image(vision)만 사용"
     # 판정은 설정한 엔진 기준. 대체 엔진으로 돌더라도 설정과 다르면 문제로 보고한다.
     issues = list(engines.get(configured, engines["rapidocr"])["issues"])
     if warning:

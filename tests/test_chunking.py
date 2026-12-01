@@ -53,10 +53,133 @@ def test_cell_is_mashed_detects_multi_numbers():
 
 
 def test_table_grid_text_with_span():
-    table = _table(2, 2, [(1, 1, "A"), (1, 2, "B"), (2, 1, "C"), (2, 2, "D")])
-    text = table_grid_text(table)
-    assert "A\tB" in text
-    assert "C\tD" in text
+    table = {
+        "type": "table",
+        "page number": 1,
+        "number of rows": 3,
+        "number of columns": 3,
+        "rows": [
+            {
+                "cells": [
+                    {
+                        "row number": 1,
+                        "column number": 1,
+                        "row span": 1,
+                        "column span": 2,
+                        "kids": [{"content": "구분"}],
+                    },
+                    {
+                        "row number": 1,
+                        "column number": 3,
+                        "row span": 1,
+                        "column span": 1,
+                        "kids": [{"content": "금액"}],
+                    },
+                ]
+            },
+            {
+                "cells": [
+                    {
+                        "row number": 2,
+                        "column number": 1,
+                        "row span": 2,
+                        "column span": 1,
+                        "kids": [{"content": "운영비"}],
+                    },
+                    {
+                        "row number": 2,
+                        "column number": 2,
+                        "row span": 1,
+                        "column span": 1,
+                        "kids": [{"content": "201-01"}],
+                    },
+                    {
+                        "row number": 2,
+                        "column number": 3,
+                        "row span": 1,
+                        "column span": 1,
+                        "kids": [{"content": "1,000"}],
+                    },
+                ]
+            },
+            {
+                "cells": [
+                    {
+                        "row number": 3,
+                        "column number": 2,
+                        "row span": 1,
+                        "column span": 1,
+                        "kids": [{"content": "201-02"}],
+                    },
+                    {
+                        "row number": 3,
+                        "column number": 3,
+                        "row span": 1,
+                        "column span": 1,
+                        "kids": [{"content": "2,000"}],
+                    },
+                ]
+            },
+        ],
+    }
+    rows = table_grid_text(table).split("\n")
+    assert rows == [
+        "구분\t구분\t금액",
+        "운영비\t201-01\t1,000",
+        "운영비\t201-02\t2,000",
+    ]
+
+
+def test_merge_cross_page_tables_three_or_more_pages_and_ignores_none_columns():
+    t1 = _table(1, 2, [(1, 1, "r1"), (1, 2, "100")], page=5)
+    t2 = _table(1, 2, [(1, 1, "r2"), (1, 2, "200")], page=6)
+    t3 = _table(1, 2, [(1, 1, "r3"), (1, 2, "300")], page=7)
+    merged = merge_cross_page_tables([t1, t2, t3])
+    assert len(merged) == 1
+    assert merged[0]["number of rows"] == 3
+    assert merged[0]["pages"] == [5, 6, 7]
+    assert table_grid_text(merged[0]).split("\n") == [
+        "r1\t100",
+        "r2\t200",
+        "r3\t300",
+    ]
+
+    # number of columns가 모두 None이면 오병합하지 않는다.
+    u1 = {"type": "table", "page number": 1, "rows": []}
+    u2 = {"type": "table", "page number": 2, "rows": []}
+    assert len(merge_cross_page_tables([u1, u2])) == 2
+
+
+def test_block_plain_text_collects_nested_list_and_kids_recursively():
+    from rag_mcp.chunking import block_plain_text
+
+    nested_list = {
+        "type": "list",
+        "list items": [
+            {
+                "type": "list item",
+                "content": "1. 상위 항목",
+                "kids": [
+                    {"type": "paragraph", "content": "세부 설명 문단"},
+                    {
+                        "type": "list",
+                        "list items": [
+                            {"type": "list item", "content": "가. 중첩 하위 항목"},
+                            {
+                                "type": "list item",
+                                "kids": [{"type": "paragraph", "content": "나. kids 안의 항목"}],
+                            },
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    text = block_plain_text(nested_list)
+    assert "1. 상위 항목" in text
+    assert "세부 설명 문단" in text
+    assert "가. 중첩 하위 항목" in text
+    assert "나. kids 안의 항목" in text
 
 
 def test_merge_cross_page_tables_same_columns():

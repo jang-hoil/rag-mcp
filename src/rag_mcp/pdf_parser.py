@@ -139,6 +139,28 @@ def _find_changed_output(
     return max(changed, key=lambda path: path.stat().st_mtime_ns) if changed else None
 
 
+def _cleanup_stale_outputs(out_dir: Path, ext: str, keep: Optional[Path]) -> None:
+    keep_resolved = keep.resolve() if keep is not None else None
+    for path in out_dir.glob(f"*.{ext}"):
+        if keep_resolved is None or path.resolve() != keep_resolved:
+            path.unlink(missing_ok=True)
+
+
+def validate_pdf_file(path: str | Path) -> Path:
+    """실존하는 일반 PDF 파일(%PDF- 시그니처 포함)인지 검증한다."""
+    pdf_path = Path(path)
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF 파일이 없습니다: {pdf_path}")
+    try:
+        with pdf_path.open("rb") as stream:
+            head = stream.read(1024)
+    except OSError as exc:
+        raise ValueError(f"PDF 파일을 읽을 수 없습니다: {pdf_path} ({exc})") from exc
+    if b"%PDF-" not in head:
+        raise ValueError(f"유효한 PDF 파일이 아닙니다(%PDF- 헤더 없음): {pdf_path}")
+    return pdf_path
+
+
 def parse_pdf(
     pdf_path: str | Path,
     document_id: str,
@@ -150,14 +172,13 @@ def parse_pdf(
 
     이미 `parsed/{document_id}/*.json`이 있으면 재변환 없이 로드(force=True면 재변환).
     """
-    pdf_path = Path(pdf_path)
-    if not pdf_path.exists():
-        raise FileNotFoundError(f"PDF 없음: {pdf_path}")
+    pdf_path = validate_pdf_file(pdf_path)
 
     out_dir = config.parsed_doc_dir(document_id)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     json_path = _find_output(out_dir, "json")
+    md_path: Optional[Path] = None
     converted = force or json_path is None
     if converted:
         import opendataloader_pdf
@@ -165,6 +186,7 @@ def parse_pdf(
         from .ocr_triage import document_needs_ocr
 
         before_json = _output_signatures(out_dir, "json")
+        before_md = _output_signatures(out_dir, "md")
 
         convert_kw: dict = dict(
             input_path=str(pdf_path),
@@ -191,18 +213,24 @@ def parse_pdf(
             json_path = _find_changed_output(out_dir, "json", before_json)
             if json_path is None:
                 raise RuntimeError(f"현재 변환의 JSON 산출물을 찾지 못함: {out_dir}")
+            md_path = _find_changed_output(out_dir, "md", before_md)
         else:
             json_path = _find_output(out_dir, "json")
+            md_path = _find_output(out_dir, "md")
+    else:
+        md_path = _find_output(out_dir, "md")
 
     if json_path is None:
         raise RuntimeError(f"JSON 산출물을 찾지 못함: {out_dir}")
 
     tree = json.loads(json_path.read_text(encoding="utf-8"))
-    # 파서가 새 JSON을 정상적으로 만든 뒤에만 이전 PDF의 페이지 그림을 버린다.
+    # 파서가 새 JSON을 정상적으로 만든 뒤에만 이전 PDF의 페이지 그림과 구 JSON/MD를 정리한다.
     # 변환/JSON 오류나 기존 JSON 재사용 시에는 원본이 없어도 볼 수 있는 캐시를 보존한다.
     if converted:
+        if force:
+            _cleanup_stale_outputs(out_dir, "json", json_path)
+            _cleanup_stale_outputs(out_dir, "md", md_path)
         invalidate_page_cache(document_id, config)
-    md_path = _find_output(out_dir, "md")
     return ParsedDoc(
         document_id=document_id,
         tree=tree,

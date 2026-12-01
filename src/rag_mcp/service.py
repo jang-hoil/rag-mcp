@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
 
-from .config import COLLECTION_BY_MODEL, Config, load_config
+from .config import COLLECTION_BY_MODEL, Config, load_config, validate_document_id
 from .embeddings import EmbeddingBackend, get_backend
 from .indexer import Indexer, ProgressCallback
 from .jobs import JobStore
@@ -20,6 +20,7 @@ from .manifest import ManifestStore
 from .models import Chunk
 from .mutation_lock import MutationGuard
 from .page_images import load_page_images
+from .pdf_parser import validate_pdf_file
 from .request_models import DocumentMetadata, JsonValue, SearchFilters
 from .retrieval import Retriever, has_chunk_sequence
 from .vector_store import VectorStore, open_qdrant_client
@@ -52,14 +53,30 @@ def _fiscal_year_from_filename(stem: str) -> Optional[int]:
 
 
 def _pdf_page_count(path: Path) -> Optional[int]:
-    """PDF 쪽수(못 읽으면 None). 소요시간 추정 전용이라 실패해도 색인을 막지 않는다."""
+    """PDF 쪽수(못 읽거나 유효한 PDF가 아니면 None)."""
     try:
         import fitz
 
-        with fitz.open(str(path)) as doc:
+        with fitz.open(str(path), filetype="pdf") as doc:
+            if not doc.is_pdf:
+                return None
             return doc.page_count
     except Exception:
         return None
+
+
+def _validate_ingest_inputs(path: str, document_id: str | None) -> tuple[str | None, dict | None]:
+    """색인 시작 전 PDF 파일·시그니처·document_id를 즉시 검증한다."""
+    try:
+        pdf_path = validate_pdf_file(path)
+    except (FileNotFoundError, ValueError) as exc:
+        return None, {"ok": False, "error": str(exc)}
+    doc_id = document_id or pdf_path.stem
+    try:
+        validate_document_id(doc_id)
+    except ValueError as exc:
+        return None, {"ok": False, "error": str(exc)}
+    return doc_id, None
 
 
 def _ingest_guidance(document_id: str, pages: Optional[int]) -> dict:
@@ -132,6 +149,13 @@ class RagService:
             if self._qdrant_client is None:
                 self._qdrant_client = open_qdrant_client(self.config)
             return self._qdrant_client
+
+    def _collection_exists(self, model: str, document_id: str) -> bool:
+        validate_document_id(document_id)
+        collection = self.config.collection_name(model, document_id)
+        client = self._client()
+        with self._qdrant_lock:
+            return client.collection_exists(collection)
 
     def _retriever(self, model: str, document_id: str) -> Retriever:
         key = (model, document_id)
@@ -235,6 +259,20 @@ class RagService:
         parsed_filters = SearchFilters.from_raw(filters)
         parsed_filters.ensure_allowed(_ALLOWED_FILTER_KEYS)
         model = embedding_model or self.config.embedding_model
+        # 미존재 문서 조회로 _retrievers 캐시가 누적되지 않도록 먼저 컬렉션 존재를 확인한다.
+        if (model, document_id) not in self._retrievers and not self._collection_exists(model, document_id):
+            manifest = self.manifests.read(document_id)
+            if manifest is None:
+                raise ValueError(
+                    f"문서 '{document_id}'는 매니페스트와 문서별 컬렉션이 모두 없습니다. "
+                    "document_id를 확인하거나 새 문서는 ingest_pdf로 색인하세요. "
+                    "기존 단일 컬렉션 문서라면 "
+                    "scripts/migrate_to_per_doc_collections.py로 이관하세요."
+                )
+            raise ValueError(
+                f"문서 '{document_id}'는 매니페스트는 있지만 문서별 Qdrant 컬렉션이 아직 없습니다. "
+                "scripts/migrate_to_per_doc_collections.py로 이관하거나 문서를 다시 색인하세요."
+            )
         retriever = self._retriever(model, document_id)
         if not retriever.store.collection_exists():
             manifest = self.manifests.read(document_id)
@@ -295,7 +333,7 @@ class RagService:
         self, chunk_id: str, embedding_model: str | None = None, neighbors: int = 0,
     ) -> dict:
         model = embedding_model or self.config.embedding_model
-        if not isinstance(neighbors, int) or not 0 <= neighbors <= self.MAX_NEIGHBORS:
+        if isinstance(neighbors, bool) or not isinstance(neighbors, int) or not 0 <= neighbors <= self.MAX_NEIGHBORS:
             return {
                 "ok": False,
                 "error": f"neighbors는 0 이상 {self.MAX_NEIGHBORS} 이하여야 합니다: {neighbors!r}",
@@ -303,6 +341,12 @@ class RagService:
         if "::" not in chunk_id:
             return {"ok": False, "error": f"청크 없음: {chunk_id}"}
         document_id = chunk_id.split("::", 1)[0]
+        try:
+            validate_document_id(document_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if (model, document_id) not in self._retrievers and not self._collection_exists(model, document_id):
+            return {"ok": False, "error": f"청크 없음: {chunk_id}"}
         retriever = self._retriever(model, document_id)
         r = retriever.get_chunk(chunk_id)
         if r is None:
@@ -447,6 +491,14 @@ class RagService:
 
         recorded_pages = self._recorded_page_count(document_id)
         new_pages = _pdf_page_count(new_path)
+        if not force and new_pages is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"유효한 PDF 파일이 아니거나 열 수 없습니다: {source_path}. "
+                    "손상된 파일이나 비-PDF 파일이 아니라면 force=True로 다시 실행하세요."
+                ),
+            }
         if (
             not force
             and recorded_pages is not None
@@ -468,7 +520,14 @@ class RagService:
             return busy
         assert token is not None
         try:
-            previous = manifest.source_path
+            # 잠금 획득 후 매니페스트를 재확인해 동시 삭제(TOCTOU)로 빈 매니페스트가 되살아나는 것을 막는다.
+            current_manifest = self.manifests.read(document_id)
+            if current_manifest is None:
+                return {
+                    "ok": False,
+                    "error": f"색인된 문서가 아닙니다(작업 도중 삭제됨): {document_id}",
+                }
+            previous = current_manifest.source_path
             resolved = str(new_path.resolve())
             self.manifests.update(document_id, source_path=resolved)
         finally:
@@ -526,7 +585,13 @@ class RagService:
                     "document_id": document_id,
                 }
             model = indexed["embedding_model"]
-        return self._indexer(model, document_id).delete_document(document_id)
+        result = self._indexer(model, document_id).delete_document(document_id)
+        with self._resource_lock:
+            for key in [k for k in self._retrievers if k[1] == document_id]:
+                self._retrievers.pop(key, None)
+            for key in [k for k in self._indexers if k[1] == document_id]:
+                self._indexers.pop(key, None)
+        return result
 
     def reindex_document(self, document_id: str, reparse: bool = False) -> dict:
         token, busy = self._reserve_mutation("reindex_document")
@@ -619,8 +684,10 @@ class RagService:
         doc_name: str | None = None, metadata: Mapping[str, JsonValue] | DocumentMetadata | None = None,
         embedding_model: str | None = None, on_progress: ProgressCallback | None = None,
     ) -> dict:
-        if not Path(path).exists():
-            return {"ok": False, "error": f"PDF 없음: {path}"}
+        doc_id, error = _validate_ingest_inputs(path, document_id)
+        if error is not None:
+            return error
+        assert doc_id is not None
         try:
             from .pipeline import parse_and_chunk  # 마일스톤2~3에서 제공
         except ImportError:
@@ -629,7 +696,6 @@ class RagService:
                 "error": "PDF 파서 파이프라인 미구현(마일스톤2~3, 샘플 PDF 대기). "
                          "이미 추출된 청크는 ingest_chunks 사용.",
             }
-        doc_id = document_id or Path(path).stem
         if on_progress is not None:
             on_progress("파싱", 0, 0)  # 쪽수 기준 진척은 파서가 알려주지 않아 단계만 보고
         chunks, meta = parse_and_chunk(
@@ -657,9 +723,10 @@ class RagService:
         진행 상황은 ingest_status(job_id)로 폴링한다. 같은 데이터 폴더의 MCP·CLI 전체에서
         변경 작업은 1개만 허용하고, 후발 요청에는 즉시 busy를 반환한다.
         """
-        if not Path(path).exists():
-            return {"ok": False, "error": f"PDF 없음: {path}"}
-        doc_id = document_id or Path(path).stem
+        doc_id, error = _validate_ingest_inputs(path, document_id)
+        if error is not None:
+            return error
+        assert doc_id is not None
         with self._submit_lock:
             token, busy = self._reserve_mutation("ingest_pdf")
             if busy:
