@@ -132,14 +132,16 @@ class JobStore:
         """마지막 job 1건을 원자적으로 기록한다(락 안에서 호출). 실패해도 색인은 계속."""
         if self._persist_path is None:
             return
+        tmp: Path | None = None
         try:
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._persist_path.with_suffix(".tmp")
+            tmp = self._persist_path.with_name(f"{self._persist_path.name}.{uuid.uuid4().hex}.tmp")
             tmp.write_text(json.dumps(asdict(job), ensure_ascii=False, default=str), encoding="utf-8")
             os.replace(tmp, self._persist_path)
             self._last_persist = time.monotonic()
         except OSError:
-            pass
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def _load_persisted(self, job_id: str) -> Job | None:
         """이 인스턴스 메모리에 없는 job을 디스크의 마지막 기록에서 복원한다(다른 job이면 None)."""

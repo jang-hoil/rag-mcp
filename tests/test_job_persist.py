@@ -108,3 +108,24 @@ def test_non_object_state_file_is_ignored(tmp_path):
     path = tmp_path / "last.json"
     path.write_text("[]", encoding="utf-8")
     assert JobStore(path).get("아무거나") is None
+
+
+def test_job_persist_uses_unique_temp_filename(tmp_path, monkeypatch):
+    from rag_mcp import jobs as jobs_mod
+
+    path = tmp_path / "last.json"
+    replaced_sources: list[str] = []
+    real_replace = jobs_mod.os.replace
+
+    def spy_replace(src, dst):
+        replaced_sources.append(str(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(jobs_mod.os, "replace", spy_replace)
+    store = JobStore(path)
+    store.create("d1")
+    store.create("d2")
+
+    assert len(replaced_sources) == 2
+    assert replaced_sources[0] != replaced_sources[1]
+    assert not replaced_sources[0].endswith("last.tmp")

@@ -107,3 +107,57 @@ def test_new_config_fields_do_not_shift_positional_order():
     names = [f.name for f in fields(Config)]
     assert names[-3:] == ["embedding_device", "hybrid_dense_candidates", "hybrid_sparse_candidates"]
     assert names.index("render_dpi") < names.index("embedding_device")
+
+
+def test_load_dotenv_parses_quotes_comments_equals_and_preserves_existing_env(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\ufeff# 상단 주석\n"
+        "\n"
+        "RAG_OCR_ENGINE=tesseract # 인라인 주석\n"
+        'RAG_QDRANT_URL="http://127.0.0.1:6333?token=a=b&c=1" # 주석\n'
+        "RAG_OCR_LANG='kor+eng'\n"
+        "export RAG_HF_OFFLINE=0\n"
+        "RAG_CROSS_RERANKER_MODEL=foo#bar\n"
+        "INVALID_LINE_WITHOUT_EQUALS\n"
+        "RAG_RERANKER=lexical\n",
+        encoding="utf-8",
+    )
+    keys = (
+        "RAG_OCR_ENGINE",
+        "RAG_QDRANT_URL",
+        "RAG_OCR_LANG",
+        "RAG_HF_OFFLINE",
+        "RAG_CROSS_RERANKER_MODEL",
+        "RAG_RERANKER",
+    )
+    for k in keys:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("RAG_RERANKER", "cross")  # 이미 설정된 프로세스 환경변수가 우선
+
+    loaded = config_mod.load_dotenv(env_file)
+
+    assert loaded["RAG_OCR_ENGINE"] == "tesseract"
+    assert loaded["RAG_QDRANT_URL"] == "http://127.0.0.1:6333?token=a=b&c=1"
+    assert loaded["RAG_OCR_LANG"] == "kor+eng"
+    assert loaded["RAG_HF_OFFLINE"] == "0"
+    assert loaded["RAG_CROSS_RERANKER_MODEL"] == "foo#bar"
+    assert config_mod.os.environ["RAG_RERANKER"] == "cross"
+    assert config_mod.os.environ["RAG_OCR_ENGINE"] == "tesseract"
+
+
+def test_load_config_reads_project_root_dotenv(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "RAG_OCR_ENGINE=tesseract\nRAG_QDRANT_MODE=server\nRAG_QDRANT_URL=http://127.0.0.1:6333\n",
+        encoding="utf-8",
+    )
+    for k in ("RAG_OCR_ENGINE", "RAG_QDRANT_MODE", "RAG_QDRANT_URL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(config_mod, "_default_dotenv_path", lambda: tmp_path / ".env")
+
+    cfg = config_mod.load_config()
+
+    assert cfg.ocr_engine == "tesseract"
+    assert cfg.qdrant_mode == "server"
+    assert cfg.qdrant_url == "http://127.0.0.1:6333"

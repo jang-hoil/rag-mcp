@@ -61,13 +61,50 @@ def test_derived_paths(tmp_path):
         del os.environ["RAG_DATA_DIR"]
 
 
-@pytest.mark.parametrize("bad", ["", ".", "..", "../escape", r"..\escape", "C:escape", "bad\x00id"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../escape",
+        r"..\escape",
+        "C:escape",
+        "bad\x00id",
+        "a<b",
+        "a>b",
+        'a"b',
+        "a|b",
+        "a?b",
+        "a*b",
+        "trailing.",
+        "trailing ",
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "NUL",
+        "nul.txt",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9.pdf",
+    ],
+)
 def test_document_id_rejects_path_escape(tmp_path, bad):
     cfg = Config(data_dir=tmp_path / "data")
     with pytest.raises(ValueError, match="document_id"):
         cfg.parsed_doc_dir(bad)
     with pytest.raises(ValueError, match="document_id"):
         cfg.manifest_path(bad)
+
+
+def test_document_id_allows_non_reserved_similar_names(tmp_path):
+    cfg = Config(data_dir=tmp_path / "data")
+    assert cfg.parsed_doc_dir("CON1").name == "CON1"
+    assert cfg.parsed_doc_dir("COM0").name == "COM0"
+    assert cfg.parsed_doc_dir("console").name == "console"
 
 
 def test_document_id_allows_korean_spaces_and_parentheses(tmp_path):
@@ -148,6 +185,17 @@ def test_invalid_qdrant_mode_fails_before_store_open():
 def test_invalid_embedding_model_fails_before_store_open():
     with pytest.raises(ValueError, match="임베딩 모델"):
         Config(embedding_model="unknown")
+
+
+def test_invalid_ocr_mode_render_dpi_and_min_chars_fail():
+    with pytest.raises(ValueError, match="ocr_mode"):
+        Config(ocr_mode="of")
+    with pytest.raises(ValueError, match="render_dpi"):
+        Config(render_dpi=0)
+    with pytest.raises(ValueError, match="render_dpi"):
+        Config(render_dpi=700)
+    with pytest.raises(ValueError, match="ocr_min_chars_per_page"):
+        Config(ocr_min_chars_per_page=-1)
 
 
 def test_chunk_payload_roundtrip():
